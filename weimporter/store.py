@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -75,6 +77,15 @@ def _now(now: int | None) -> int:
     return int(time.time()) if now is None else now
 
 
+def _sha(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _check_name(name: object, what: str) -> None:
+    if not isinstance(name, str) or not 1 <= len(name) <= 64:
+        raise ValueError("%s的名字要 1–64 个字符" % what)
+
+
 def _dumps(obj: object) -> str:
     """原样序列化：不转义非 ASCII、紧凑分隔。"""
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -100,6 +111,12 @@ def _receipt(db: sqlite3.Connection, batch_id: str) -> dict | None:
     total, imported = row
     return {"batch_id": batch_id, "total": total, "imported": imported,
             "status": status_of(imported, total)}
+
+
+def _sources(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute("SELECT name, url, last_run_at, last_ok_at, last_error FROM sources"
+                      " ORDER BY name").fetchall()
+    return [dict(zip(("name", "url", "last_run_at", "last_ok_at", "last_error"), r)) for r in rows]
 
 
 class Store:
@@ -234,3 +251,115 @@ class Store:
             shown = owned if done_at is not None else confirmed
         return 200, {"batch_id": batch_id, "total": owned, "imported": shown,
                      "status": status_of(shown, owned)}
+
+    # ---- 令牌 ----
+
+    def add_token(self, kind: str, name: str, now: int | None = None) -> str:
+        """发一把令牌，返回原文（只此一次）；库里只存 sha256。"""
+        if kind not in ("upload", "consumer"):
+            raise ValueError("令牌种类只能是 upload 或 consumer")
+        _check_name(name, "令牌")
+        token = secrets.token_urlsafe(32)
+        with self._tx() as db:
+            if db.execute("SELECT 1 FROM tokens WHERE name = ?", (name,)).fetchone() is not None:
+                raise ValueError("已经有叫这个名字的令牌")
+            db.execute("INSERT INTO tokens (name, kind, sha256, created_at) VALUES (?, ?, ?, ?)",
+                       (name, kind, _sha(token), _now(now)))
+        return token
+
+    def check_token(self, kind: str, token: str) -> str | None:
+        """种类对、没吊销就返回令牌名，否则 None。"""
+        if not isinstance(token, str):
+            return None
+        try:
+            digest = _sha(token)
+        except UnicodeEncodeError:
+            return None
+        with self._read() as db:
+            row = db.execute("SELECT name FROM tokens WHERE sha256 = ? AND kind = ? AND revoked_at IS NULL",
+                             (digest, kind)).fetchone()
+        return None if row is None else row[0]
+
+    def list_tokens(self) -> list[dict]:
+        with self._read() as db:
+            rows = db.execute("SELECT name, kind, created_at, revoked_at FROM tokens ORDER BY name").fetchall()
+        return [dict(zip(("name", "kind", "created_at", "revoked_at"), r)) for r in rows]
+
+    def revoke_token(self, name: str, now: int | None = None) -> bool:
+        """吊销，马上生效；没有这个名字返回 False。已吊销的再吊销不改时间。"""
+        with self._tx() as db:
+            if db.execute("SELECT 1 FROM tokens WHERE name = ?", (name,)).fetchone() is None:
+                return False
+            db.execute("UPDATE tokens SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL",
+                       (_now(now), name))
+        return True
+
+    # ---- 拉取源 ----
+
+    def add_source(self, name: str, url: str, token: str) -> None:
+        """url 由调用方先规范化；令牌存原文（要拿去请求）。"""
+        _check_name(name, "拉取源")
+        if not isinstance(url, str) or not url:
+            raise ValueError("拉取源地址不能为空")
+        if not isinstance(token, str) or not token:
+            raise ValueError("拉取源令牌不能为空")
+        with self._tx() as db:
+            if db.execute("SELECT 1 FROM sources WHERE name = ?", (name,)).fetchone() is not None:
+                raise ValueError("已经有叫这个名字的拉取源")
+            db.execute("INSERT INTO sources (name, url, token) VALUES (?, ?, ?)", (name, url, token))
+
+    def list_sources(self) -> list[dict]:
+        """不含令牌。"""
+        with self._read() as db:
+            return _sources(db)
+
+    def pull_targets(self, name: str | None = None) -> list[dict]:
+        """要去拉的源（含令牌）；给了名字只返回那一个，没有就空列表。"""
+        sql, args = "SELECT name, url, token FROM sources", ()
+        if name is not None:
+            sql, args = sql + " WHERE name = ?", (name,)
+        with self._read() as db:
+            rows = db.execute(sql + " ORDER BY name", args).fetchall()
+        return [dict(zip(("name", "url", "token"), r)) for r in rows]
+
+    def remove_source(self, name: str) -> bool:
+        with self._tx() as db:
+            return db.execute("DELETE FROM sources WHERE name = ?", (name,)).rowcount > 0
+
+    def record_pull(self, name: str, now: int, error: str | None) -> None:
+        """记一次拉取的结果：成功清掉上次的错，失败只记错、不动上次成功时间。"""
+        with self._tx() as db:
+            if error is None:
+                db.execute("UPDATE sources SET last_run_at = ?, last_ok_at = ?, last_error = NULL"
+                           " WHERE name = ?", (now, now, name))
+            else:
+                db.execute("UPDATE sources SET last_run_at = ?, last_error = ? WHERE name = ?",
+                           (now, error, name))
+
+    # ---- 清理和状态 ----
+
+    def prune(self, keep_days: int, now: int | None = None) -> int:
+        """spec §11：前哨收下早于 keep_days 天的记录，正文置空；id、批次、回执都留着。返回清掉的条数。"""
+        if type(keep_days) is not int or keep_days < 1:
+            raise ValueError("保留天数至少 1")
+        cutoff = _now(now) - keep_days * 86400
+        with self._tx() as db:
+            return db.execute("UPDATE records SET body = NULL WHERE body IS NOT NULL"
+                              " AND delivered_at IS NOT NULL AND delivered_at < ?", (cutoff,)).rowcount
+
+    def stats(self) -> dict:
+        """只有计数和时间，没有记录内容。"""
+        with self._read() as db:
+            batches = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+            waiting_batches, waiting_records = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(owned), 0) FROM batches"
+                " WHERE done_at IS NULL AND owned > 0").fetchone()
+            stored = db.execute("SELECT COUNT(*) FROM records WHERE body IS NOT NULL").fetchone()[0]
+            delivered = db.execute("SELECT COUNT(*) FROM records WHERE delivered_at IS NOT NULL").fetchone()[0]
+            last_push = dict(db.execute(
+                "SELECT t.name, MAX(b.received_at) FROM tokens t JOIN batches b ON b.origin = t.name"
+                " WHERE t.kind = 'upload' GROUP BY t.name").fetchall())
+            sources = _sources(db)
+        return {"batches": batches, "waiting_batches": waiting_batches, "waiting_records": waiting_records,
+                "stored_bodies": stored, "delivered": delivered, "last_push": last_push,
+                "sources": sources}
