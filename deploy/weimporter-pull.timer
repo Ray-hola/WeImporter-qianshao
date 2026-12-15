@@ -1,0 +1,16 @@
+# 每分钟叫起一次 weimporter-pull.service。
+# 只有登记了拉取源才需要启用：systemctl enable --now weimporter-pull.timer
+# 现在没有拉取源，不用启用；启用了也无害，只是每分钟空跑一次。
+#
+# 没有 prune 的定时器：记录默认一直留，不自动删。要清的时候手动跑
+#   python3 -m weimporter prune --keep-days N
+# 两次 pull 重叠时，后来的那次发现上一次没跑完就直接退出。
+
+[Unit]
+Description=WeImporter（前哨版）：每分钟去拉取源取一次
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+
+[Install]
+WantedBy=timers.target

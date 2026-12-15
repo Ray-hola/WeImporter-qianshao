@@ -1,0 +1,16 @@
+# WeImporter（前哨版）的「去拉取源取一遍」：一次性命令，由 weimporter-pull.timer 每分钟叫起。
+# 只有登记了拉取源（python3 -m weimporter source add …）才需要它；没有拉取源时 pull 只打印一行提示、退出 0。
+# 所有源都没出错退出 0，有任何一个源出错退出 1，`systemctl status` / `journalctl` 里看得到。
+#
+# 路径、用户要和 weimporter.service 一致，两个才用同一个库。
+
+[Unit]
+Description=WeImporter（前哨版）：去拉取源取一遍
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=weimporter
+WorkingDirectory=/opt/WeImporter-qianshao
+ExecStart=/usr/bin/python3 -m weimporter pull
+UMask=0077

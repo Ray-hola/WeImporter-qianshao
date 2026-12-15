@@ -1,0 +1,29 @@
+# WeImporter（前哨版）的 systemd 服务示例：常驻，只管 HTTP（收推送、给前哨取）。
+#
+# 用法（root 下）：
+#   1. 把仓库放到 /opt/WeImporter-qianshao（占位路径，换成你的），
+#      Python 要 3.10 以上，没有别的依赖。
+#   2. useradd --system --home /opt/WeImporter-qianshao weimporter
+#      chown weimporter: /opt/WeImporter-qianshao   （库会建在它下面的 runtime/，目录 700、文件 600）
+#   3. cp deploy/weimporter.service /etc/systemd/system/
+#      systemctl daemon-reload && systemctl enable --now weimporter
+#   4. 令牌、状态、清理都在同一个目录下用同一个用户跑，库路径才对得上：
+#      sudo -u weimporter python3 -m weimporter token add upload --name "Ray 的 Mac"
+#
+# 默认只听 127.0.0.1:18813；对外的 HTTPS 反代见 nginx-weimporter.conf.example。
+
+[Unit]
+Description=WeImporter（前哨版）：收发端推来的微信记录
+After=network.target
+
+[Service]
+User=weimporter
+WorkingDirectory=/opt/WeImporter-qianshao
+ExecStart=/usr/bin/python3 -m weimporter serve
+Restart=on-failure
+RestartSec=5
+# 库里有群聊记录：新建的文件只有自己能读写
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

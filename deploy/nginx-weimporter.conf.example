@@ -1,0 +1,41 @@
+# WeImporter（前哨版）的 nginx 反代示例：只把「收推送」这一个接口放到公网。
+#
+# 用法：把下面两段放进前哨域名的配置里（域名、证书、listen 443 ssl 等照你原来的写）。
+#   - limit_req_zone 要放在 http { } 层（或 conf.d 里 server 之外）。
+#   - location 放进 server { } 里。
+# HTTPS 在这里终止；WeImporter 自己只听 127.0.0.1:18813，不带 TLS。
+#
+# 故意不放的：/v1/consumer/next 和 /v1/consumer/receipts（前哨取批、回报）。
+# 它们只在 127.0.0.1:18813 上，前哨和 WeImporter 在同一台服务器，直接连回环，不经过这里、不对外。
+# 以后别图省事把它们也反代出去：那里面是完整的群聊记录。
+
+# 限流示例（数字按你的实际调）：每个来源 IP 平均每分钟 60 次，突发最多 20 次。
+# 发端一次只发一批，回填历史时会连着发，所以突发别设太小。
+limit_req_zone $binary_remote_addr zone=weimporter_push:1m rate=60r/m;
+
+# 只放行 POST /v1/records/batches，别的路径一律走 server 里原有的配置（这里没有的就是 404）。
+location = /v1/records/batches {
+    limit_except POST { deny all; }
+
+    # 比 WeImporter 的上限（1,000,000 字节）略大：1m 是 1,048,576 字节，
+    # 超限的体让 WeImporter 自己回 413，发端才能认出「这一批太大、立即搁置」。
+    client_max_body_size 1m;
+
+    # 被限流时回 429：发端会退避后重发，不会把这一批搁置。
+    limit_req zone=weimporter_push burst=20 nodelay;
+    limit_req_status 429;
+
+    # Authorization（上传令牌）默认原样转给 WeImporter，不用另外写。
+    proxy_pass http://127.0.0.1:18813;
+}
+
+# 如果发端的基地址带了路径前缀（比如 https://<前哨域名>/weimporter），由这里去掉前缀再转给 18813，
+# 把上面的 location 换成下面这段（proxy_pass 末尾写了路径，nginx 就会把匹配到的部分换成它）：
+#
+# location = /weimporter/v1/records/batches {
+#     limit_except POST { deny all; }
+#     client_max_body_size 1m;
+#     limit_req zone=weimporter_push burst=20 nodelay;
+#     limit_req_status 429;
+#     proxy_pass http://127.0.0.1:18813/v1/records/batches;
+# }
