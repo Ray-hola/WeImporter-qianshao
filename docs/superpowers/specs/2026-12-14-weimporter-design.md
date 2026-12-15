@@ -19,12 +19,12 @@
 | 令牌 | **命令行发，每台设备一把**：库里只存 sha256，可单独吊销 |
 | 前哨怎么取 | **照 PR #6 按批取**：`next` 一次一批（只含这批第一次带来的记录），`receipts` 回报收下几条，没收全 15 分钟后再给 |
 | 推还是拉 | **都推**；拉取器按合约做全、有测试，现在不登记真实的拉取源 |
-| 保留多久 | **前哨收下满 30 天删正文**（天数可配），只留去重用的 id 和批次回执；前哨没取走的一直留着 |
-| 进程怎么分 | **`serve` + 定时命令**：`serve` 只管 HTTP；`pull`、`prune` 是一次性命令，由 systemd timer / cron 定时跑 |
+| 保留多久 | **一直留，不自动删**（Ray 12-14 更正：别删正文）；保留一个手动的 `prune --keep-days N`，哪天想清了由人手动跑，不配定时器 |
+| 进程怎么分 | **`serve` + 定时命令**：`serve` 只管 HTTP；`pull` 是一次性命令，由 systemd timer / cron 定时跑（`prune` 也是一次性命令，但只手动跑） |
 
 ### 2.1 全存全给的代价和防护
 
-服务器上会有群聊发送者、正文这些个人信息。防护：库目录 700、库文件 600；日志和命令输出从不出现记录内容；运行数据在 `runtime/`，不进 git（`.gitignore` 已有）；消费口只在回环上，不经反代对外；推送只走 HTTPS；前哨收下 30 天后删正文。
+服务器上会**长期**有群聊发送者、正文这些个人信息（默认不删）。防护：库目录 700、库文件 600；日志和命令输出从不出现记录内容；运行数据在 `runtime/`，不进 git（`.gitignore` 已有）；消费口只在回环上，不经反代对外；推送只走 HTTPS；需要时可手动 `prune` 清掉前哨已收下的旧正文。
 
 前哨拿到完整记录后，往下游导出时仍受它自己的导出合约约束（`config/downstream_export_contract.v1.json` 的 `forbidden_payloads: raw_observation_payload`）；仓库若要公开，按前哨 SECURITY.md 先做个人信息专项审核。这两条写进 README。
 
@@ -36,7 +36,7 @@
 2. 主动拉：对登记的发端拉取口跑协议第 5 节的 `next` / `ack`。
 3. 推和拉调同一个「幂等收批次」`ingest`。
 4. 给前哨：`GET /v1/consumer/next`、`POST /v1/consumer/receipts`。
-5. 令牌、拉取源、清理、状态的命令行。
+5. 令牌、拉取源、手动清理、状态的命令行。
 6. 协议里发现的出入，WeExporter 那份和本仓库副本一起改（第 10 节）。
 
 不做：前哨那头的消费端（前哨仓库另提 PR）；接管 PR #6 的链接网关；媒体文件；给发端查回执的接口；限流（交给反代）；真服务器部署（只给示例配置）。
@@ -53,7 +53,7 @@ WeImporter-qianshao/
     puller.py     拉取器：对登记的发端跑 next → ingest → ack
     __main__.py   命令行：serve | pull | prune | token … | source … | status
   tests/          unittest；HTTP 处理用 socketpair 测
-  deploy/         nginx 反代示例；systemd 的 serve 服务、pull / prune 定时器示例
+  deploy/         nginx 反代示例；systemd 的 serve 服务、pull 定时器示例
   docs/consumer.md  给前哨的消费接口说明（前哨照它写消费端）
 ```
 
@@ -268,13 +268,13 @@ python3 -m weimporter [--db PATH] source add 名字 --url 地址
 python3 -m weimporter [--db PATH] source list
 python3 -m weimporter [--db PATH] source remove 名字
 python3 -m weimporter [--db PATH] pull [--source 名字]
-python3 -m weimporter [--db PATH] prune [--keep-days 30]
+python3 -m weimporter [--db PATH] prune --keep-days N
 python3 -m weimporter [--db PATH] status
 ```
 
 - `token add`：名字 1–64 个字符；令牌是 `secrets.token_urlsafe(32)`（43 个 URL 安全字符），**只打印这一次**，提示「请现在复制，之后看不到」；库里存 sha256 十六进制。名字已有就报错。
 - `token list`：名字、种类、建立时间、吊销时间（不显示令牌和哈希）。`token revoke`：设 `revoked_at`，马上生效。
-- `prune`：`body` 不为空、`delivered_at` 早于 `now - keep_days × 86400` 的记录，`body` 置空。`--keep-days` 至少 1。批次、`batch_records`、记录 id 一直留着，所以发端重发、重新回填都不会再交给前哨一次。打印清掉几条。
+- `prune`：**只手动跑，不配定时器**。`body` 不为空、`delivered_at` 早于 `now - keep_days × 86400` 的记录，`body` 置空。`--keep-days` 必填（没有默认值），至少 1。批次、`batch_records`、记录 id 一直留着，所以发端重发、重新回填都不会再交给前哨一次。打印清掉几条。
 - `status`：批次总数、等前哨取的批数和条数、还存着正文的条数、已交给前哨的条数；每把上传令牌最近一次推送的时间；每个拉取源最近一次的结果。只有计数和时间，没有内容。
 - 输出和报错都是中文；给人看的时间用台北时间。
 
@@ -282,8 +282,8 @@ python3 -m weimporter [--db PATH] status
 
 - `nginx-weimporter.conf.example`：`location = /v1/records/batches`，只放行 POST，`client_max_body_size 1m`（比 1,000,000 字节略大，让 WeImporter 自己回 413），`proxy_pass http://127.0.0.1:18813`，并附限流示例；消费口不出现在反代里。
 - `weimporter.service`：`python3 -m weimporter serve`，`Restart=on-failure`，`UMask=0077`。
-- `weimporter-pull.service` + `.timer`（每分钟，没有拉取源时可以不启用）；`weimporter-prune.service` + `.timer`（每小时）。
-- README 改写：怎么起服务、发令牌、在发端「设置 → 目的地 → WeImporter（推）」填 `https://<前哨域名>` 和上传令牌、前哨怎么取（指向 `docs/consumer.md`）、隐私说明（第 2.1 节）。
+- `weimporter-pull.service` + `.timer`（每分钟，没有拉取源时可以不启用）。没有清理定时器（记录默认一直留，`prune` 只手动跑）。
+- README 改写：怎么起服务、发令牌、在发端「设置 → 目的地 → WeImporter（推）」填 `https://<前哨域名>` 和上传令牌、前哨怎么取（指向 `docs/consumer.md`）、隐私说明（第 2.1 节，写明默认一直留、`prune` 怎么手动跑）。
 
 ## 13. 测试（unittest，`python3 -m unittest discover -s tests`）
 

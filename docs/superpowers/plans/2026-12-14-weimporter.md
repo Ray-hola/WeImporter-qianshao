@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 做出 WeImporter 收端：幂等收 WeExporter 推来的信封、能去发端拉取口拉、按 Ray 定的规则全存（30 天后删正文）、给前哨一个 `next` / `receipts` 消费口，全部有测试。
+**Goal:** 做出 WeImporter 收端：幂等收 WeExporter 推来的信封、能去发端拉取口拉、按 Ray 定的规则全存（默认一直留，只有手动 `prune`）、给前哨一个 `next` / `receipts` 消费口，全部有测试。
 
-**Architecture:** `envelope`（纯函数验信封、复算 batch_id）← `store`（SQLite，唯一碰库的模块）← `server`（HTTP：推送 + 前哨取）/ `puller`（拉取器）← `__main__`（命令行）。`serve` 是唯一常驻进程；`pull`、`prune` 是定时跑的一次性命令。
+**Architecture:** `envelope`（纯函数验信封、复算 batch_id）← `store`（SQLite，唯一碰库的模块）← `server`（HTTP：推送 + 前哨取）/ `puller`（拉取器）← `__main__`（命令行）。`serve` 是唯一常驻进程；`pull` 是定时跑的一次性命令，`prune` 是手动跑的一次性命令。
 
 **Tech Stack:** Python 3.10+ 标准库（`sqlite3`、`http.server`、`http.client`、`unittest`），零依赖。
 
@@ -17,7 +17,7 @@
 - 所有面向人的文字（命令输出、错误体 `{"error": …}`、README、docs）用中文；代码注释跟着用中文、简短。
 - **任何日志、命令输出、错误体里都不出现记录内容（发送者、正文、群名）和令牌原文。**
 - 库：目录 700、文件 600、WAL、`busy_timeout` 5000 毫秒；默认 `<仓库>/runtime/weimporter.sqlite3`。
-- 常量（照抄 spec）：`SCHEMA = "wechat-message/1"`；一批最多 100 条；推送体上限 1,000,000 字节；前哨回执体上限 16384 字节；重试间隔 900 秒；默认端口 18813；拉取 `limit=50`；拉取回应上限 60,000,000 字节；网络读写超时 30 秒；保留天数默认 30、至少 1。
+- 常量（照抄 spec）：`SCHEMA = "wechat-message/1"`；一批最多 100 条；推送体上限 1,000,000 字节；前哨回执体上限 16384 字节；重试间隔 900 秒；默认端口 18813；拉取 `limit=50`；拉取回应上限 60,000,000 字节；网络读写超时 30 秒；`prune --keep-days` 必填、没有默认值、至少 1（记录默认一直留，没有清理定时器）。
 - 测试：`python3 -m unittest discover -s tests -t .`，在仓库根目录跑；HTTP 一律走 `socket.socketpair()`（Claude 的沙箱里连不上回环 TCP）。
 - 提交：作者 `ray <ruixupeng@gmail.com>`（仓库已配置），提交说明中文，末尾 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`；只在本地提交，不推。
 - WeExporter 仓库（`~/Desktop/Tools/wechat-cli`）只允许改 `docs/protocol.md`，提交前要 Ray 点头。
@@ -385,7 +385,7 @@ git commit -m "puller：去发端拉取口 next / ack" -m "Co-Authored-By: Claud
 
 **Files:**
 - Create: `weimporter/__main__.py`
-- Create: `deploy/nginx-weimporter.conf.example`、`deploy/weimporter.service`、`deploy/weimporter-pull.service`、`deploy/weimporter-pull.timer`、`deploy/weimporter-prune.service`、`deploy/weimporter-prune.timer`
+- Create: `deploy/nginx-weimporter.conf.example`、`deploy/weimporter.service`、`deploy/weimporter-pull.service`、`deploy/weimporter-pull.timer`
 - Modify: `README.md`（整篇改写）
 - Test: `tests/test_cli.py`
 
@@ -395,9 +395,9 @@ git commit -m "puller：去发端拉取口 next / ack" -m "Co-Authored-By: Claud
 
 子命令照 spec §11。`--db` 是顶层参数，默认 `store.DEFAULT_DB`。`ValueError` 打印成一行中文到 stderr、返回 1。`source add` 的令牌：`sys.stdin.isatty()` 时 `getpass("拉取令牌：")`，否则读一行 `sys.stdin.readline().strip()`。`token add` 打印令牌和「请现在复制，之后看不到。」。`serve` 打印「WeImporter 在 http://127.0.0.1:18813 等推送（Ctrl-C 停）」后 `serve_forever()`，Ctrl-C 正常退出返回 0。时间列用 `taipei()`。
 
-部署示例照 spec §12：nginx 只放 `location = /v1/records/batches`（`limit_except POST { deny all; }`、`client_max_body_size 1m`、`proxy_pass http://127.0.0.1:18813`、`limit_req` 示例），注释说明消费口故意不放；systemd 单元 `WorkingDirectory=` 写占位路径 `/opt/WeImporter-qianshao`，`UMask=0077`，serve `Restart=on-failure`；pull 每分钟（`OnCalendar=*-*-* *:*:00`）、prune 每小时（`OnCalendar=hourly`）。
+部署示例照 spec §12：nginx 只放 `location = /v1/records/batches`（`limit_except POST { deny all; }`、`client_max_body_size 1m`、`proxy_pass http://127.0.0.1:18813`、`limit_req` 示例），注释说明消费口故意不放；systemd 单元 `WorkingDirectory=` 写占位路径 `/opt/WeImporter-qianshao`，`UMask=0077`，serve `Restart=on-failure`；pull 每分钟（`OnCalendar=*-*-* *:*:00`）。**没有 prune 的定时器**：记录默认一直留，`prune` 只手动跑（Ray 12-14 更正）。
 
-README 改写（中文）：这个仓库是什么（保留开头的收发两端表格）、隐私说明（spec §2.1 原文要点）、快速开始（发上传令牌 → 起 serve → 在发端「设置 → 目的地 → WeImporter（推）」填 `https://<前哨域名>` 和令牌 → 点「测试」）、给前哨（发消费令牌，指向 `docs/consumer.md`）、拉取（`source add` / `pull`，说明现在没配）、清理和状态、部署（指向 `deploy/`）、测试命令、协议（指向 `docs/protocol.md`，以 WeExporter 那份为准）。
+README 改写（中文）：这个仓库是什么（保留开头的收发两端表格）、隐私说明（spec §2.1 原文要点：默认一直留，服务器上长期有个人信息，需要时手动 `prune --keep-days N`）、快速开始（发上传令牌 → 起 serve → 在发端「设置 → 目的地 → WeImporter（推）」填 `https://<前哨域名>` 和令牌 → 点「测试」）、给前哨（发消费令牌，指向 `docs/consumer.md`）、拉取（`source add` / `pull`，说明现在没配）、清理和状态、部署（指向 `deploy/`）、测试命令、协议（指向 `docs/protocol.md`，以 WeExporter 那份为准）。
 
 - [ ] **Step 1: 写失败的测试 `tests/test_cli.py`**（用 `contextlib.redirect_stdout/stderr` 抓输出，`--db` 指向临时目录）
 
@@ -410,7 +410,7 @@ def test_source_add_reads_stdin(self):
     # stdin 换成 io.StringIO("secret-token\n")；source add mac --url http://100.101.1.2:8766 → 0；
     # pull_targets()[0]["token"] == "secret-token"；source list 输出里没有 "secret-token"
 def test_source_add_bad_url(self):  # --url http://8.8.8.8 → 1，stderr 说明明文的风险
-def test_prune_and_keep_days(self):  # prune --keep-days 0 → 非 0（argparse 或 ValueError）；prune → 0，打印清掉几条
+def test_prune_and_keep_days(self):  # 不带 --keep-days → 非 0（必填）；--keep-days 0 → 非 0；--keep-days 30 → 0，打印清掉几条
 def test_status_no_content(self):  # 推一批后 status → 0；输出里有「等前哨取」之类的计数，没有 "一段文字"
 def test_pull_without_sources(self):  # pull → 0，提示没有拉取源
 ```
