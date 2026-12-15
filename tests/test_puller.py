@@ -202,6 +202,24 @@ class NormalizeUrlTest(unittest.TestCase):
                 self.assertNotIn("8.8.8.8", str(cm.exception))
 
 
+class CheckTokenTest(unittest.TestCase):
+    def test_ok(self):
+        for token in ("a" * 32, "A" * 128, "feed-token_0123456789abcdefABCDEF-xyz", "-" * 32, "_" * 40):
+            with self.subTest(len(token)):
+                puller.check_token(token)  # 不抛
+
+    def test_bad(self):
+        for token in ("", "a" * 31, "a" * 129, "a" * 31 + " ", " " + "a" * 32, "a" * 16 + " " + "a" * 16,
+                      "a" * 31 + "\n", "a" * 32 + "\n", "a" * 31 + "ａ", "令牌" * 20, "a" * 31 + ".", "a" * 31 + "=",
+                      "Bearer " + "a" * 32, None, 123):
+            with self.subTest(repr(token)[:20]):
+                with self.assertRaises(ValueError) as cm:
+                    puller.check_token(token)  # type: ignore[arg-type]
+                self.assertRegex(str(cm.exception), "[一-鿿]")
+                self.assertIn("令牌", str(cm.exception))
+                self.assertNotIn("aaa", str(cm.exception))  # 不回显
+
+
 class DefaultConnectTest(unittest.TestCase):
     def test_http_and_https(self):
         c = puller._default_connect("http://127.0.0.1:8766")
@@ -434,6 +452,38 @@ class PullSourceTest(PullerTestBase):
         self.assertEqual(len(calls), 2)  # 出错那批之后的不再试
         self.assertEqual(self.source()["last_error"], err)
 
+    def test_recursion_error_in_ingest_is_a_400_rejection(self):
+        # 嵌套深得验信封爆栈（推送那头同样回 400）：这批永远收不下，不能让它堵住后面的批
+        a, b, c = env(1), env(2), env(3)
+        feed = self.feed([page([a, b], 2, True), page([c], 3, False)])
+        real = self.store.ingest
+        seen = []
+
+        def deep(envelope, origin, now=None):
+            seen.append(envelope["batch_id"])
+            if envelope["batch_id"] == b["batch_id"]:
+                raise RecursionError("maximum recursion depth exceeded: 一段文字 张三")
+            return real(envelope, origin, now=now)
+        self.store.ingest = deep  # type: ignore[method-assign]
+        err = self.run_source(feed)
+        self.assertEqual(err, "有 1 批收不下：400 ×1")  # 记成被拒，不是「本地库出错」
+        self.assertEqual(seen, [a["batch_id"], b["batch_id"], c["batch_id"]])  # 继续往后走
+        self.assertEqual(feed.acks(), [[a["batch_id"]], [c["batch_id"]]])  # 坏的那批不确认
+        self.assertEqual(feed.next_afters(), ["0", "2"])
+        self.assertEqual(self.source()["last_error"], err)
+        self.assertNotIn("一段文字", err)
+        self.assertEqual(len(self.batch_rows()), 2)
+
+    def test_recursion_error_only_batch_sends_no_ack_and_exits_1(self):
+        feed = self.feed([page([env(1)], 1, False)])
+        self.store.ingest = mock.Mock(side_effect=RecursionError())  # type: ignore[method-assign]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = puller.pull(self.store, connect=feed.connect)
+        self.assertEqual(code, 1)
+        self.assertIn("有 1 批收不下：400 ×1", out.getvalue())
+        self.assertEqual(feed.acks(), [])
+
     def test_ingest_crash_on_first_batch_sends_no_ack(self):
         feed = self.feed([page([env(1)], 1, False)])
         self.store.ingest = mock.Mock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
@@ -527,6 +577,57 @@ class PullSourceTest(PullerTestBase):
                 with mock.patch.object(puller, "MAX_RESPONSE", 100):
                     self.assertEqual(self.run_source(feed), "回应太大")
 
+    def test_read_does_not_allocate_the_cap_per_response(self):
+        # HTTPResponse.read(n) 会先开 n 字节的缓冲区：别每个 200 回应都要 MAX_RESPONSE 那么多
+        real = http.client.HTTPResponse.read
+        amts = []
+
+        def spy(resp, amt=None):
+            amts.append(amt)
+            return real(resp, amt)
+        for length in (True, False):  # 带 Content-Length 的，和读到关连接为止的
+            with self.subTest(length=length):
+                amts.clear()
+                feed, target = self.case([page([env(1)], 1, False)])
+                feed.next_reply = (200, json.dumps(page([env(1)], 1, False)).encode(), length)
+                with mock.patch.object(http.client.HTTPResponse, "read", spy):
+                    self.assertIsNone(puller.pull_source(self.store, target, feed.connect, now=1000))
+                self.assertGreaterEqual(len(amts), 2)  # next 和 ack 都读了
+                self.assertNotIn(None, amts)
+                self.assertLessEqual(max(amts), 65536, amts)
+
+    def test_known_length_reads_exactly_that_much(self):
+        feed = self.feed([])
+        body = json.dumps(page([], 0, False)).encode()
+        feed.next_reply = (200, body, True)
+        amts = []
+        real = http.client.HTTPResponse.read
+
+        def spy(resp, amt=None):
+            amts.append(amt)
+            return real(resp, amt)
+        with mock.patch.object(http.client.HTTPResponse, "read", spy):
+            self.assertIsNone(self.run_source(feed))
+        self.assertEqual(amts, [len(body)])
+
+    def test_unknown_length_over_the_cap_reads_in_chunks_and_stops(self):
+        # 没有 Content-Length：分块读，到上限 + 1 字节就停，报回应太大
+        feed = self.feed([])
+        feed.next_reply = (200, b"x" * 200_000, False)
+        amts, got = [], []
+        real = http.client.HTTPResponse.read
+
+        def spy(resp, amt=None):
+            amts.append(amt)
+            data = real(resp, amt)
+            got.append(len(data))
+            return data
+        with mock.patch.object(puller, "MAX_RESPONSE", 100_000), \
+                mock.patch.object(http.client.HTTPResponse, "read", spy):
+            self.assertEqual(self.run_source(feed), "回应太大")
+        self.assertLessEqual(max(amts), 65536)
+        self.assertEqual(sum(got), 100_001)  # 读到上限 + 1 字节就停，没把 200,000 字节读完
+
     def test_response_at_limit_is_fine(self):
         body = json.dumps(page([], 0, False)).encode()
         feed = self.feed([])
@@ -564,9 +665,11 @@ class PullSourceTest(PullerTestBase):
 
 class PullTest(PullerTestBase):
     def run_pull(self, *args, **kwargs):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        """返回 (退出码, stdout)；stderr 的内容放在 self.err。"""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = puller.pull(self.store, *args, **kwargs)
+        self.err = err.getvalue()
         return code, out.getvalue()
 
     def test_no_sources(self):
@@ -578,11 +681,12 @@ class PullTest(PullerTestBase):
         self.feed([], name="mac")
         code, out = self.run_pull("没有的", connect=FakeFeed().connect)
         self.assertEqual(code, 1)
-        self.assertEqual(out.strip(), "没有这个拉取源：没有的")
+        self.assertEqual(out, "")  # 报错走 stderr，和 CLI 其他命令一致
+        self.assertEqual(self.err.strip(), "没有这个拉取源：没有的")
 
     def test_unknown_name_when_no_sources_at_all(self):
         code, out = self.run_pull("x", connect=FakeFeed().connect)
-        self.assertEqual((code, out.strip()), (1, "没有这个拉取源：x"))
+        self.assertEqual((code, out, self.err.strip()), (1, "", "没有这个拉取源：x"))
 
     def test_pull_all_ok(self):
         feed = self.feed([page([env(1), env(2)], 2, False)], name="mac")

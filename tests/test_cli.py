@@ -20,6 +20,8 @@ from weimporter.store import DEFAULT_DB, Store
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+FEED_TOKEN = "secret-token-0123456789abcdefABCDEF_xyz"  # 拉取令牌（发端那把）：32–128 位的令牌字符
+TTY_TOKEN = "tty-token-0123456789abcdefABCDEF_-xyz"
 
 
 class _Tty(io.StringIO):
@@ -111,11 +113,11 @@ class TokenCommandTest(CliTestBase):
 class SourceCommandTest(CliTestBase):
     def test_source_add_reads_stdin(self):
         code, out, err = self.run_cli("source", "add", "mac", "--url", "http://100.101.1.2:8766/",
-                                      stdin="secret-token\n")
+                                      stdin=FEED_TOKEN + "\n")
         self.assertEqual((code, err), (0, ""))
         self.assertNotIn("secret-token", out)
         self.assertEqual(self.store().pull_targets(),
-                         [{"name": "mac", "url": "http://100.101.1.2:8766", "token": "secret-token"}])
+                         [{"name": "mac", "url": "http://100.101.1.2:8766", "token": FEED_TOKEN}])
         code, out, err = self.run_cli("source", "list")
         self.assertEqual((code, err), (0, ""))
         self.assertIn("mac", out)
@@ -126,15 +128,15 @@ class SourceCommandTest(CliTestBase):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), \
                 mock.patch("sys.stdin", _Tty("不该读到这行\n")), \
-                mock.patch.object(cli, "getpass", return_value="tty-token") as gp:
+                mock.patch.object(cli, "getpass", return_value=TTY_TOKEN) as gp:
             code = cli.main(["--db", str(self.db), "source", "add", "mac", "--url", "https://example.com"])
         self.assertEqual(code, 0)
         gp.assert_called_once_with("拉取令牌：")
-        self.assertEqual(self.store().pull_targets()[0]["token"], "tty-token")
-        self.assertNotIn("tty-token", out.getvalue() + err.getvalue())
+        self.assertEqual(self.store().pull_targets()[0]["token"], TTY_TOKEN)
+        self.assertNotIn(TTY_TOKEN, out.getvalue() + err.getvalue())
 
     def test_source_add_bad_url(self):
-        code, out, err = self.run_cli("source", "add", "mac", "--url", "http://8.8.8.8", stdin="secret-token\n")
+        code, out, err = self.run_cli("source", "add", "mac", "--url", "http://8.8.8.8", stdin=FEED_TOKEN + "\n")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("明文", err)
         self.assertNotIn("secret-token", err)
@@ -146,18 +148,52 @@ class SourceCommandTest(CliTestBase):
         self.assertEqual(code, 1)
         self.assertIn("令牌", err)
         # 名字重复
-        self.assertEqual(self.run_cli("source", "add", "mac", "--url", "https://example.com", stdin="t\n")[0], 0)
-        code, _, err = self.run_cli("source", "add", "mac", "--url", "https://example.org", stdin="t2\n")
+        self.assertEqual(self.run_cli("source", "add", "mac", "--url", "https://example.com",
+                                      stdin=FEED_TOKEN + "\n")[0], 0)
+        code, _, err = self.run_cli("source", "add", "mac", "--url", "https://example.org", stdin=FEED_TOKEN + "2\n")
         self.assertEqual(code, 1)
         self.assertIn("名字", err)
         # 没给 --url
         self.assertNotEqual(self.run_cli("source", "add", "x", stdin="t\n")[0], 0)
 
+    def test_source_add_rejects_malformed_token(self):
+        # 发端的令牌是 [A-Za-z0-9_-]{32,128}：贴歪的在登记时就拦，不等每次拉取都报「连不上」
+        good = FEED_TOKEN
+        bad = {"空": "", "短一位": "a" * 31, "长一位": "a" * 129, "中间有空白": good[:20] + " " + good[20:],
+               "中间有 tab": good[:20] + "\t" + good[20:], "全角字母": good[:20] + "ａ" + good[20:],
+               "带中文": "令牌" + good, "带点": good[:20] + "." + good[20:], "带引号": good + '"',
+               "带等号": good + "=", "带 Bearer 前缀": "Bearer " + good}
+        for name, token in bad.items():
+            with self.subTest(name):
+                code, out, err = self.run_cli("source", "add", "mac", "--url", "https://example.com",
+                                              stdin=token + "\n")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("令牌", err)
+                self.assertRegex(err, "[一-鿿]")  # 中文说明
+                self.assertNotIn("0123456789", err)  # 不回显令牌
+                self.assertEqual(self.store().list_sources(), [])
+        # 终端里输入（getpass）也一样
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("sys.stdin", _Tty("")), \
+                mock.patch.object(cli, "getpass", return_value=good + " x"):
+            code = cli.main(["--db", str(self.db), "source", "add", "mac", "--url", "https://example.com"])
+        self.assertEqual(code, 1)
+        self.assertIn("令牌", err.getvalue())
+        self.assertEqual(self.store().list_sources(), [])
+        # 边界：32 位和 128 位照收；两头的空白（行尾换行、多敲的空格）不算
+        for i, token in enumerate(("a" * 32, "B-_" * 42 + "cd", " " + good + "  ")):
+            with self.subTest("合格", token=len(token)):
+                code, _, err = self.run_cli("source", "add", "ok%d" % i, "--url", "https://example.com",
+                                            stdin=token + "\n")
+                self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.store().list_sources()), 3)
+        self.assertEqual(len(self.store().pull_targets("ok1")[0]["token"]), 128)
+
     def test_source_list_and_remove(self):
         code, out, _ = self.run_cli("source", "list")
         self.assertEqual(code, 0)
         self.assertIn("还没有拉取源", out)
-        self.run_cli("source", "add", "mac", "--url", "https://example.com", stdin="secret-token\n")
+        self.run_cli("source", "add", "mac", "--url", "https://example.com", stdin=FEED_TOKEN + "\n")
         self.store().record_pull("mac", 1797133400, "令牌不对")
         code, out, _ = self.run_cli("source", "list")
         self.assertIn(taipei(1797133400), out)  # 上次跑，台北时间
@@ -178,9 +214,9 @@ class PullCommandTest(CliTestBase):
         self.assertIn("还没有拉取源", out)
 
     def test_pull_unknown_source_fails(self):
-        code, out, _ = self.run_cli("pull", "--source", "没有这个")  # 没有源，不会去连任何地址
-        self.assertEqual(code, 1)
-        self.assertIn("没有这个拉取源", out)
+        code, out, err = self.run_cli("pull", "--source", "没有这个")  # 没有源，不会去连任何地址
+        self.assertEqual((code, out), (1, ""))  # 出错的话在 stderr，和 source remove 一样
+        self.assertEqual(err.strip(), "没有这个拉取源：没有这个")
 
     def test_pull_passes_name_and_exit_code(self):
         for ret in (0, 1):
@@ -241,7 +277,7 @@ class StatusCommandTest(CliTestBase):
         s = self.store()
         _, added, _ = self.run_cli("token", "add", "upload", "--name", "Ray 的 Mac")
         self.run_cli("token", "add", "upload", "--name", "闲置的")
-        self.run_cli("source", "add", "mac", "--url", "https://example.com", stdin="secret-token\n")
+        self.run_cli("source", "add", "mac", "--url", "https://example.com", stdin=FEED_TOKEN + "\n")
         s.ingest(make_envelope(), "Ray 的 Mac", now=1797133400)
         code, out, err = self.run_cli("status")
         self.assertEqual((code, err), (0, ""))

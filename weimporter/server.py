@@ -3,6 +3,9 @@
 检查顺序：路径 → 令牌 → Content-Length → 体。每个回应都是 JSON（501 的标准库错误页除外），
 带 Cache-Control: no-store。日志一行一条：时间、方法、路径、状态码、令牌名、batch_id、条数，
 从不写记录内容和令牌。
+
+POST 在读体之前就回应（404 / 401 / 413）时：先回应，再把声明的体读掉丢弃（最多 MAX_DRAIN，
+总时限 REQUEST_TIMEOUT）再关。不读就关，内核会发 RST，对方收不到刚回的状态码。
 """
 from __future__ import annotations
 
@@ -20,7 +23,8 @@ from .store import Store
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18813
 MAX_RECEIPT_BODY = 16384  # 前哨回执体上限（字节）
-REQUEST_TIMEOUT = 30  # 单次读写超时（秒）
+REQUEST_TIMEOUT = 30  # 单次读写超时（秒）；排空体的总时限也是这个数
+MAX_DRAIN = 2_000_000  # 提前回应后，最多读掉丢弃这么多字节的体
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 PUSH = "/v1/records/batches"
@@ -50,6 +54,9 @@ def _parse(data: bytes) -> object:
         return json.loads(data.decode("utf-8"))
     except RecursionError:  # 嵌套太深（3.9 上 json 抛这个）
         raise ValueError("嵌套太深") from None
+
+
+_ERROR_TEXT = {400: "请求格式不对", 414: "地址太长", 431: "请求头太长或太多", 505: "不支持这个 HTTP 版本"}
 
 
 def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type[BaseHTTPRequestHandler]:
@@ -97,6 +104,15 @@ def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type
         def do_POST(self):
             self._dispatch("POST")
 
+        def send_error(self, code, message=None, explain=None):
+            """标准库在解析请求时回的错误页（400 / 414 / 431 …）改走 JSON；501 保留标准库的页（spec §7）。
+            文字固定，不带标准库拼进去的请求行。"""
+            if code == 501:
+                return super().send_error(code, message, explain)
+            if self.request_version == "HTTP/0.9":  # 请求行都没解析出来：照样回带状态行和头的正经回应
+                self.request_version = "HTTP/1.0"
+            self._reply(int(code), {"error": _ERROR_TEXT.get(int(code), "请求不对")})
+
         def _dispatch(self, method: str) -> None:
             try:
                 self._serve(method)
@@ -111,11 +127,11 @@ def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type
             path = self.path.split("?", 1)[0]
             kind = ROUTES.get((method, path))
             if kind is None:
-                return self._reply(404, {"error": "没有这个接口"})
+                return self._refuse(method, 404, {"error": "没有这个接口"})
             auth = self.headers.get("Authorization", "")
             name = store.check_token(kind, auth[7:]) if auth.startswith("Bearer ") else None
             if name is None:  # 没带、不对、吊销、种类不对，一律这一句
-                return self._reply(401, {"error": "令牌不对"}, {"WWW-Authenticate": "Bearer"})
+                return self._refuse(method, 401, {"error": "令牌不对"}, {"WWW-Authenticate": "Bearer"})
             self._token = name
             if method == "GET":
                 batch = store.next_batch()
@@ -130,17 +146,23 @@ def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type
             else:
                 self._receipt(data)
 
-        def _read_body(self, limit: int) -> bytes | None:
-            """Content-Length 不对或太大就回应并返回 None（太大不读体）；对方断了抛 _Gone。"""
+        def _declared(self) -> int | None:
+            """请求声明的体长；没带、重复、不是十进制数字返回 None。长得离谱的数字按 10**12 算（一定超限）。"""
             values = self.headers.get_all("Content-Length") or []
             text = values[0].strip() if len(values) == 1 else ""
             if not (text.isascii() and text.isdigit()):
-                self._reply(400, {"error": "要带数字的 Content-Length"})
                 return None
             digits = text.lstrip("0") or "0"
-            size = int(digits) if len(digits) <= 12 else limit + 1  # 长得离谱的数字一定超限
+            return int(digits) if len(digits) <= 12 else 10 ** 12
+
+        def _read_body(self, limit: int) -> bytes | None:
+            """Content-Length 不对或太大就回应并返回 None（太大：先回 413，再排空体）；对方断了抛 _Gone。"""
+            size = self._declared()
+            if size is None:
+                self._reply(400, {"error": "要带数字的 Content-Length"})
+                return None
             if size > limit:
-                self._reply(413, {"error": "体太大了"})
+                self._refuse("POST", 413, {"error": "体太大了"})
                 return None
             try:
                 data = self.rfile.read(size)
@@ -149,6 +171,31 @@ def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type
             if len(data) < size:  # 没发够就断了
                 raise _Gone
             return data
+
+        def _refuse(self, method: str, status: int, obj: object, extra: dict | None = None) -> None:
+            """体还没读就拒绝：先回应；POST 再把体排空（回应先到，才不会被 RST 吃掉）。"""
+            self._reply(status, obj, extra)
+            if method == "POST":
+                self._drain()
+
+        def _drain(self) -> None:
+            """读掉并丢弃声明的体（最多 MAX_DRAIN 字节），总时限 REQUEST_TIMEOUT 秒，然后关连接。
+            总时限不只是单次读的超时：慢慢滴的客户端也只能占住线程这么久。没声明长度就没得排。"""
+            self.close_connection = True
+            left = min(self._declared() or 0, MAX_DRAIN)
+            deadline = time.monotonic() + REQUEST_TIMEOUT
+            try:
+                while left > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(min(left, 65536))
+                    if not chunk:  # 对方发完关了写端
+                        break
+                    left -= len(chunk)
+            except OSError:  # 超时或对方断了：回应已经发出去了，不用再说什么
+                pass
 
         def _push(self, origin: str, data: bytes) -> None:
             try:
@@ -202,6 +249,13 @@ def make_handler(store: Store, log: Callable[[str], None] | None = None) -> type
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        """handle() 里漏出来的异常：只记类名。默认实现会把 traceback 打到 stderr。"""
+        try:
+            _stderr_log("%s 内部错误 %s" % (taipei(int(time.time())), type(sys.exc_info()[1]).__name__))
+        except Exception:  # 日志写不出去也不能再抛
+            pass
 
 
 class _Server6(_Server):

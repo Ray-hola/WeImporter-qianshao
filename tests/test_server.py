@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import re
@@ -48,9 +49,11 @@ class ServerTestBase(unittest.TestCase):
             sock.close()
 
     def call(self, method, path, body=None, token=None, headers=None, length=UNSET, raw=None,
-             half_close=False, handler=None, wait=10):
+             half_close=False, handler=None, wait=10, wire=None):
         """经 socketpair 发一个请求给真 Handler。POST 默认带 Content-Length；length=None 不带，
-        给数字就按这个数声明。返回 (状态, 头, 体字节)；服务端没回应时状态是 0。"""
+        给数字就按这个数声明。wire 给了就原样发这串字节（不拼请求头）。
+        服务端提前回应时会把体排空再关：声明的比发的多时要 half_close=True，否则它会等到超时。
+        返回 (状态, 头, 体字节)；服务端没回应时状态是 0。"""
         a, b = socket.socketpair()
         a.settimeout(20)  # 万一哪里写错了，别让测试挂住
         t = threading.Thread(target=self._serve, args=(handler or self.Handler, b))
@@ -66,7 +69,7 @@ class ServerTestBase(unittest.TestCase):
         if length is not None:
             head += "Content-Length: %d\r\n" % length
         try:
-            a.sendall(head.encode("latin-1") + b"\r\n" + data)  # 头按 latin-1 发，和服务端解码一致
+            a.sendall(wire if wire is not None else head.encode("latin-1") + b"\r\n" + data)  # 头按 latin-1 发，和服务端解码一致
             if half_close:
                 a.shutdown(socket.SHUT_WR)
         except OSError:  # 服务端不读体就回了、关了连接：回应还在缓冲里，照样读
@@ -88,6 +91,45 @@ class ServerTestBase(unittest.TestCase):
         status = int(lines[0].split(" ", 2)[1])
         self.seen.append((path, status, hdrs, content))
         return status, hdrs, content
+
+    # ---- 分步客户端：先发头、读回应、再发体，看服务端是不是先回应后排空 ----
+
+    def open_conn(self):
+        """开一条连接，真 Handler 在另一个线程里跑；返回 (客户端 socket, 线程)。"""
+        a, b = socket.socketpair()
+        a.settimeout(20)
+        t = threading.Thread(target=self._serve, args=(self.Handler, b))
+        t.start()
+        self.addCleanup(a.close)
+        return a, t
+
+    @staticmethod
+    def head(path, token, length):
+        return ("POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n"
+                "Content-Length: %d\r\n\r\n" % (path, token, length)).encode("latin-1")
+
+    @staticmethod
+    def read_response(a):
+        """按 Content-Length 读一个回应，不等 EOF；返回 (状态, 头, 体字节)。"""
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = a.recv(65536)
+            assert chunk, "回应头还没读完连接就断了"
+            buf += chunk
+        top, _, content = buf.partition(b"\r\n\r\n")
+        lines = top.decode("latin-1").split("\r\n")
+        hdrs = {k.lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])}
+        while len(content) < int(hdrs["content-length"]):
+            chunk = a.recv(65536)
+            assert chunk, "回应体还没读完连接就断了"
+            content += chunk
+        return int(lines[0].split(" ", 2)[1]), hdrs, content
+
+    def assert_eof(self, a, t):
+        """读到 EOF（服务端关了连接），处理线程也结束了。"""
+        self.assertEqual(a.recv(65536), b"")
+        t.join(10)
+        self.assertFalse(t.is_alive(), "处理线程没结束")
 
     def jcall(self, method, path, body=None, token=None, **kw):
         """返回 (状态, 解析后的 JSON 体)。"""
@@ -146,8 +188,10 @@ class PushTest(ServerTestBase):
              400, "要带数字的 Content-Length"),
             ("Content-Length 为空", ("POST", P, good, U, {"length": None, "headers": {"Content-Length": ""}}),
              400, "要带数字的 Content-Length"),
-            ("体超 1,000,000 字节", ("POST", P, None, U, {"raw": b"{}", "length": MAX_BODY + 1}), 413, "体太大了"),
-            ("体大得离谱", ("POST", P, None, U, {"raw": b"{}", "length": 10 ** 30}), 413, "体太大了"),
+            ("体超 1,000,000 字节", ("POST", P, None, U, {"raw": b"{}", "length": MAX_BODY + 1, "half_close": True}),
+             413, "体太大了"),
+            ("体大得离谱", ("POST", P, None, U, {"raw": b"{}", "length": 10 ** 30, "half_close": True}),
+             413, "体太大了"),
             ("体不是 JSON", ("POST", P, None, U, {"raw": b"not json"}), 400, "体不是合法的 JSON"),
             ("体是 JSON 数组", ("POST", P, None, U, {"raw": b"[1, 2]"}), 400, "信封必须是 JSON 对象"),
             ("体是 null", ("POST", P, None, U, {"raw": b"null"}), 400, "信封必须是 JSON 对象"),
@@ -186,17 +230,20 @@ class PushTest(ServerTestBase):
         # 恰好 1,000,000 字节照读（内容不是 JSON，所以是 400）；多一个字节才 413
         s, _, c = self.call("POST", server.PUSH, token=self.up, raw=b" " * MAX_BODY)
         self.assertEqual((s, json.loads(c)), (400, {"error": "体不是合法的 JSON"}))
-        s, _, c = self.call("POST", server.PUSH, token=self.up, raw=b"{}", length=MAX_BODY + 1)
+        s, _, c = self.call("POST", server.PUSH, token=self.up, raw=b"{}", length=MAX_BODY + 1, half_close=True)
         self.assertEqual((s, json.loads(c)), (413, {"error": "体太大了"}))
 
-    def test_413_does_not_read_body(self):
-        # 声明 1,000,001 字节、只发 10 字节：马上回 413，不等读体超时
-        with mock.patch.object(server, "REQUEST_TIMEOUT", 5):
-            t0 = time.monotonic()
-            s, h, c = self.call("POST", server.PUSH, token=self.up, raw=b"0123456789", length=MAX_BODY + 1)
-            elapsed = time.monotonic() - t0
+    def test_413_replies_before_body_then_drains(self):
+        # 只发头：413 先到（不等体）；体随后发完，服务端读掉丢弃，之后才关连接（R7）
+        a, t = self.open_conn()
+        a.sendall(self.head(server.PUSH, self.up, MAX_BODY + 1))
+        s, h, c = self.read_response(a)  # 按 Content-Length 读完回应，没等 EOF
         self.assertEqual((s, json.loads(c)), (413, {"error": "体太大了"}))
-        self.assertLess(elapsed, 3)
+        self.assertEqual(h["cache-control"], "no-store")
+        self.assertTrue(t.is_alive())  # 回完应还在等体，没有急着关
+        a.sendall(b" " * (MAX_BODY + 1))  # 服务端在排空，所以发得完
+        self.assert_eof(a, t)
+        self.assertEqual(self.store.stats()["batches"], 0)  # 体没被当成批收下
 
     def test_garbage_bodies_are_400(self):
         bodies = {"非法 UTF-8（像 UTF-16 的 BOM）": b"\xff\xfe",
@@ -274,6 +321,150 @@ class PushTest(ServerTestBase):
         self.assertEqual(err.getvalue(), "")
 
 
+class DrainTest(ServerTestBase):
+    """POST 在读体之前就回应（401 / 404 / 413）：先回应，再排空声明的体，才不会被 RST 吃掉回应。"""
+
+    def test_early_replies_reply_first_then_drain_whole_body(self):
+        big = 600_000
+        cases = [  # (名字, 路径, 令牌, 声明的体长, 状态)
+            ("推送 413", server.PUSH, self.up, MAX_BODY + 1, 413),
+            ("回执 413", server.RECEIPTS, self.co, server.MAX_RECEIPT_BODY + 1, 413),
+            ("令牌不对 401", server.PUSH, "x" * 43, big, 401),
+            ("拿消费令牌推 401", server.PUSH, self.co, big, 401),
+            ("回执口令牌不对 401", server.RECEIPTS, "x" * 43, big, 401),
+            ("路径不对 404", "/nope", self.up, big, 404),
+            ("前哨 next 上 POST 404", server.NEXT, self.co, big, 404),
+        ]
+        for name, path, token, length, status in cases:
+            with self.subTest(name):
+                a, t = self.open_conn()
+                a.sendall(self.head(path, token, length))
+                s, h, c = self.read_response(a)
+                self.assertEqual(s, status, c)
+                self.assertEqual(h["cache-control"], "no-store")
+                self.assertTrue(t.is_alive())
+                a.sendall(b" " * length)  # 整个体都发得出去：服务端在读
+                self.assert_eof(a, t)
+        self.assertEqual(self.store.stats()["batches"], 0)
+
+    def test_drain_stops_at_cap(self):
+        # 声明 10**30：只读掉 MAX_DRAIN 字节就关，不傻等剩下的
+        self.assertEqual(server.MAX_DRAIN, 2_000_000)
+        a, t = self.open_conn()
+        a.sendall(self.head(server.PUSH, self.up, 10 ** 30))
+        self.assertEqual(self.read_response(a)[0], 413)
+        a.sendall(b" " * server.MAX_DRAIN)  # 不半关：只要读够了，服务端自己关
+        self.assert_eof(a, t)
+        with self.assertRaises(OSError):  # 服务端已经关了
+            a.sendall(b" " * 10)
+
+    def test_drain_counts_body_bytes_already_buffered(self):
+        # 头和一部分体一起到的（体已经进了缓冲区）：算在声明的长度里，不会多等
+        a, t = self.open_conn()
+        a.sendall(self.head(server.PUSH, "x" * 43, 5000) + b" " * 4000)
+        self.assertEqual(self.read_response(a)[0], 401)
+        a.sendall(b" " * 1000)
+        self.assert_eof(a, t)
+
+    def test_drain_ends_when_client_half_closes(self):
+        a, t = self.open_conn()
+        a.sendall(self.head(server.PUSH, self.up, 10 ** 30))
+        self.assertEqual(self.read_response(a)[0], 413)
+        a.sendall(b" " * 1000)
+        a.shutdown(socket.SHUT_WR)
+        self.assert_eof(a, t)
+
+    def test_drain_stall_is_cut_off_by_deadline(self):
+        # 声明了、一个字节也不发、也不关：排空等到总时限就放弃，回应早就发出去了
+        with mock.patch.object(server, "REQUEST_TIMEOUT", 1):
+            t0 = time.monotonic()
+            s, _, c = self.call("POST", server.PUSH, token=self.up, raw=b"", length=MAX_BODY + 1, wait=5)
+            elapsed = time.monotonic() - t0
+        self.assertEqual((s, json.loads(c)), (413, {"error": "体太大了"}))
+        self.assertGreaterEqual(elapsed, 0.8)  # 确实等了（排空了）
+        self.assertLess(elapsed, 4)
+
+    def test_drain_slow_drip_is_cut_off_by_overall_deadline(self):
+        # 每 0.2 秒滴一个字节：单次读从不超时，只有总时限能把它掐掉
+        with mock.patch.object(server, "REQUEST_TIMEOUT", 1):
+            a, t = self.open_conn()
+            a.sendall(self.head(server.PUSH, self.up, MAX_BODY + 1))
+            self.assertEqual(self.read_response(a)[0], 413)
+            t0 = time.monotonic()
+            try:
+                while time.monotonic() - t0 < 6:
+                    a.sendall(b"x")
+                    time.sleep(0.2)
+            except OSError:  # 服务端到点关了连接
+                pass
+            elapsed = time.monotonic() - t0
+            t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 4)  # 没有总时限的话，会一直陪它滴到 6 秒
+
+    def test_only_post_is_drained(self):
+        # GET 声明了体也不等：回完就关
+        with mock.patch.object(server, "REQUEST_TIMEOUT", 5):
+            t0 = time.monotonic()
+            s, _, _ = self.call("GET", "/nope", length=100)
+            elapsed = time.monotonic() - t0
+        self.assertEqual(s, 404)
+        self.assertLess(elapsed, 3)
+
+    def test_missing_or_bad_content_length_is_nothing_to_drain(self):
+        # 没声明体长：没得排，回完就关（401 / 404 在读 Content-Length 之前）
+        with mock.patch.object(server, "REQUEST_TIMEOUT", 5):
+            t0 = time.monotonic()
+            for path, token in ((server.PUSH, "x" * 43), ("/nope", self.up)):
+                for extra in ({"length": None}, {"length": None, "headers": {"Content-Length": "abc"}}):
+                    s, _, _ = self.call("POST", path, token=token, raw=b"", **extra)
+                    self.assertIn(s, (401, 404))
+            self.assertLess(time.monotonic() - t0, 3)
+
+
+class InteropTest(ServerTestBase):
+    """拿 http.client（发端 urllib 底下的库）当客户端：它先把整个体发完才读回应。
+    服务端提前回应后不读体就关的话，发送途中连接就断了，状态码永远读不到——
+    发端会把 413 / 401 当成网络错误重试，而不是搁置 / 报「令牌不对」。"""
+
+    def send(self, path, token, body):
+        a, b = socket.socketpair()
+        t = threading.Thread(target=self._serve, args=(self.Handler, b))
+        t.start()
+        conn = http.client.HTTPConnection("weimporter.invalid", 80, timeout=20)
+        conn.sock = a  # 不会真连：sock 已设好
+        try:
+            conn.request("POST", path, body=body, headers={"Authorization": "Bearer " + token,
+                                                           "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "处理线程没结束")
+
+    def test_oversized_push_reads_413(self):
+        self.assertEqual(self.send(server.PUSH, self.up, b" " * (MAX_BODY + 1)), (413, {"error": "体太大了"}))
+
+    def test_oversized_receipt_reads_413(self):
+        body = b" " * (server.MAX_RECEIPT_BODY + 1)
+        self.assertEqual(self.send(server.RECEIPTS, self.co, body), (413, {"error": "体太大了"}))
+
+    def test_large_body_with_wrong_token_reads_401(self):
+        self.assertEqual(self.send(server.PUSH, "x" * 43, b" " * 500_000), (401, {"error": "令牌不对"}))
+        revoked = self.store.add_token("upload", "旧的")
+        self.store.revoke_token("旧的")
+        self.assertEqual(self.send(server.PUSH, revoked, b" " * MAX_BODY), (401, {"error": "令牌不对"}))
+
+    def test_large_body_on_wrong_path_reads_404(self):
+        self.assertEqual(self.send("/nope", self.up, b" " * 500_000), (404, {"error": "没有这个接口"}))
+
+    def test_control_normal_push_still_works(self):
+        env = make_envelope(ids=A_IDS)
+        s, payload = self.send(server.PUSH, self.up, json.dumps(env).encode())
+        self.assertEqual((s, payload["status"]), (202, "received"))
+
+
 class ConsumerTest(ServerTestBase):
     def test_consumer_next_and_receipts(self):
         env = make_envelope(ids=A_IDS)
@@ -338,8 +529,9 @@ class ConsumerTest(ServerTestBase):
         self.assertEqual(self.receipt({"batch_id": bid, "imported": 10 ** 20}), (400, {"error": "imported 超出范围"}))
         # 不存在的批
         self.assertEqual(self.receipt({"batch_id": HEX64, "imported": 0}), (404, {"error": "没有这一批"}))
-        # 体 16385 字节：413，不读体；16384 字节照读
-        s, _, c = self.call("POST", server.RECEIPTS, token=self.co, raw=b"x" * 10, length=server.MAX_RECEIPT_BODY + 1)
+        # 体 16385 字节：413（先回应、再排空体）；16384 字节照读
+        s, _, c = self.call("POST", server.RECEIPTS, token=self.co, raw=b"x" * 10, length=server.MAX_RECEIPT_BODY + 1,
+                            half_close=True)
         self.assertEqual((s, json.loads(c)), (413, {"error": "体太大了"}))
         s, _, c = self.call("POST", server.RECEIPTS, token=self.co, raw=b" " * server.MAX_RECEIPT_BODY)
         self.assertEqual((s, json.loads(c)), (400, shape))
@@ -349,7 +541,7 @@ class ConsumerTest(ServerTestBase):
         self.assertEqual(self.next()[1]["batch"]["batch_id"], bid)
 
     def test_receipt_413_with_real_body(self):
-        # 真发 16385 字节：回应在、体没被读（发送方可能在发送途中被断开，所以不要求发完）
+        # 真发 16385 字节：回应在，体被排空
         s, _, c = self.call("POST", server.RECEIPTS, token=self.co, raw=b"x" * (server.MAX_RECEIPT_BODY + 1))
         self.assertEqual((s, json.loads(c)), (413, {"error": "体太大了"}))
 
@@ -400,7 +592,7 @@ class ProtocolTest(ServerTestBase):
         self.push(dict(env, batch_id="0" * 64))  # 409
         self.push(dict(env, schema="x/2"))  # 422
         self.push(raw=b"{", envelope={})  # 400
-        self.call("POST", server.PUSH, token=self.up, raw=b"{}", length=MAX_BODY + 1)  # 413
+        self.call("POST", server.PUSH, token=self.up, raw=b"{}", length=MAX_BODY + 1, half_close=True)  # 413
         self.call("GET", "/nope")  # 404
         self.next()  # 200
         self.next(token=None)  # 401
@@ -417,6 +609,42 @@ class ProtocolTest(ServerTestBase):
                 self.assertIsInstance(json.loads(content.decode("utf-8")), dict)
                 self.assertEqual(h["server"], "WeImporter")
                 self.assertNotIn("python", json.dumps(h).lower())  # 不报 Python 版本
+
+    def test_stdlib_parse_errors_are_json_no_store(self):
+        # 请求行 / 请求头坏了，标准库自己回的错误页（400 / 414 / 431 / 505）也走 JSON + no-store
+        head = b"GET /x HTTP/1.1\r\nHost: h\r\n"
+        cases = [
+            ("请求行只有一个词", b"SECRETXYZ\r\n\r\n", 400),
+            ("请求行四个词", b"GET /x HTTP/1.1 SECRETXYZ\r\n\r\n", 400),
+            ("版本写坏", b"GET /x HTTP/SECRETXYZ\r\n\r\n", 400),
+            ("版本太高", b"GET /x HTTP/9.9\r\n\r\n", 505),
+            ("请求行太长", b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n", 414),
+            ("请求头太多", head + b"A: SECRETXYZ\r\n" * 150 + b"\r\n", 431),
+            ("一行请求头太长", head + b"A: " + b"b" * 70000 + b"\r\n\r\n", 431),
+        ]
+        for name, wire, status in cases:
+            with self.subTest(name):
+                self.seen.clear()
+                s, h, c = self.call("GET", "/", wire=wire)
+                self.assertEqual(s, status, c)
+                self.assertEqual(h["cache-control"], "no-store")
+                self.assertEqual(h["content-type"], "application/json; charset=utf-8")
+                self.assertEqual(int(h["content-length"]), len(c))
+                self.assertEqual(h["server"], "WeImporter")
+                payload = json.loads(c.decode("utf-8"))
+                self.assertEqual(set(payload), {"error"})
+                self.assertRegex(payload["error"], "[一-鿿]")  # 中文说明
+                self.assertNotIn("SECRETXYZ", c.decode("utf-8"))  # 标准库拼进去的请求行不回显
+        text = "\n".join(self.lines)
+        self.assertNotIn("SECRETXYZ", text)
+        self.assertEqual(len(self.lines), len(cases))  # 每个回应一行日志
+        for line in self.lines:
+            self.assertRegex(line, LogTest.LINE)
+
+    def test_501_keeps_the_stdlib_page(self):
+        s, h, c = self.call("PUT", server.PUSH, token=self.up, length=None)
+        self.assertEqual(s, 501)
+        self.assertTrue(h["content-type"].startswith("text/html"))  # spec §7：501 除外
 
     def test_unsupported_methods_are_501(self):
         for method in ("PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"):
@@ -523,6 +751,46 @@ class LogTest(ServerTestBase):
         self.assertIn(env["batch_id"], out)
         self.assertNotIn(self.up, out)
         self.assertNotIn("一段文字", out)
+
+
+class HandleErrorTest(ServerTestBase):
+    def make(self):
+        # 不真绑端口：和 test_make_server_builds_loopback_servers 一样把绑定、监听换成空操作
+        with mock.patch("http.server.HTTPServer.server_bind"), mock.patch("socketserver.TCPServer.server_activate"):
+            srv = server.make_server(self.store, "127.0.0.1", 0)
+        self.addCleanup(srv.server_close)
+        return srv
+
+    def test_handle_error_logs_only_the_class_name(self):
+        srv = self.make()
+
+        class Boom(BaseHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("张三 一段文字 令牌")  # 异常文字里有内容：不该出现在任何输出里
+
+        srv.RequestHandlerClass = Boom
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            srv.process_request_thread(b, ("127.0.0.1", 1))  # 和真请求同一条路：异常漏出 handle → handle_error
+        out = err.getvalue()
+        self.assertIn("RuntimeError", out)
+        self.assertEqual(len(out.splitlines()), 1)  # 一行，不是 traceback
+        for bad in ("Traceback", "张三", "一段文字", "令牌", "File "):
+            self.assertNotIn(bad, out)
+
+    def test_handle_error_survives_a_broken_stderr(self):
+        srv = self.make()
+
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise OSError("stderr 关了")
+        with contextlib.redirect_stderr(Closed()):
+            try:
+                raise RuntimeError("x")
+            except RuntimeError:
+                srv.handle_error(None, ("127.0.0.1", 1))  # 不再抛
 
 
 class MakeServerTest(ServerTestBase):

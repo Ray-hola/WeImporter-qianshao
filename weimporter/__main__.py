@@ -97,6 +97,7 @@ def _token_revoke(store: Store, args) -> int:
 def _source_add(store: Store, args) -> int:
     url = puller.normalize_url(args.url)  # 先验地址，免得白输一遍令牌
     token = getpass("拉取令牌：") if sys.stdin.isatty() else sys.stdin.readline().strip()
+    puller.check_token(token)  # 贴歪了就在这里说，别等每次拉取都报「连不上」
     store.add_source(args.name, url, token)
     print("已登记拉取源 %s：%s" % (args.name, url))
     return 0

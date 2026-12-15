@@ -12,6 +12,7 @@ import json
 import os
 import re
 import ssl
+import sys
 import time
 from collections import Counter
 from typing import Callable
@@ -27,6 +28,7 @@ TIMEOUT = 30                # 单次读写超时（秒）
 _HTTP_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
 _HOSTNAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")  # 发端令牌的样子（wechat_cli.TOKEN）
 _BAD_SHAPE = "拉取口回的格式不对"
 
 
@@ -73,6 +75,14 @@ def normalize_url(url: str) -> str:
     return "%s://%s%s" % (parts.scheme, shown, "" if port is None else ":%d" % port)
 
 
+def check_token(token: str) -> None:
+    """拉取令牌要和发端的令牌一个样。不合格抛 ValueError（中文，不回显令牌）。
+    贴错的令牌（带了空白或全角字符）存进去，每次拉取都报「连不上」，会让人去查网络。"""
+    if not (isinstance(token, str) and _TOKEN.fullmatch(token)):
+        raise ValueError("拉取令牌不对：要 32–128 个字符，只有字母、数字、横线、下划线（和发端的令牌一样）；"
+                         "是不是多贴了空白或少贴了一截？")
+
+
 @functools.lru_cache(maxsize=1)
 def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()  # 验证书、验主机名
@@ -85,6 +95,23 @@ def _default_connect(url: str) -> http.client.HTTPConnection:
         return http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=TIMEOUT,
                                            context=_ssl_context())
     return http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=TIMEOUT)
+
+
+def _read_limited(resp: http.client.HTTPResponse) -> bytes:
+    """读 200 的体，最多 MAX_RESPONSE + 1 字节（多出来的那一个字节用来发现超限）。
+    read(n) 会先开 n 字节的缓冲区，所以别每次都要 6000 万：长度知道就按长度读，不知道就一块块读。"""
+    cap = MAX_RESPONSE + 1
+    if resp.length is not None:
+        return resp.read(min(cap, resp.length))
+    parts: list[bytes] = []
+    total = 0
+    while total < cap:
+        chunk = resp.read(min(65536, cap - total))
+        if not chunk:
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    return b"".join(parts)
 
 
 def _request(connect: Callable[[str], http.client.HTTPConnection], url: str, token: str, method: str,
@@ -100,7 +127,7 @@ def _request(connect: Callable[[str], http.client.HTTPConnection], url: str, tok
         conn = connect(url)
         conn.request(method, path, body=data, headers=headers)  # http.client 不跟随重定向
         resp = conn.getresponse()
-        raw = resp.read(MAX_RESPONSE + 1) if resp.status == 200 else b""
+        raw = _read_limited(resp) if resp.status == 200 else b""
         status = resp.status
     except (OSError, http.client.HTTPException, ValueError) as e:  # 含超时、证书错、令牌里有非法字符
         raise _PullError("连不上：" + type(e).__name__) from None
@@ -148,6 +175,8 @@ def _walk(store: Store, target: dict, connect, now: int | None, counts: dict) ->
         for envelope in batches:  # 不是对象的元素也交给 ingest（它回 400），不在这里崩
             try:
                 code, body = store.ingest(envelope, origin, now=now)
+            except RecursionError:  # 嵌套深得验信封爆栈：和推送一样算 400，这批永远收不下，别让它堵住后面的
+                code = 400
             except Exception as e:  # 库写不进去：已收下的先 ack，然后停
                 crash = "本地库出错：" + type(e).__name__
                 break
@@ -211,7 +240,7 @@ def pull(store: Store, name: str | None = None,
             if name is None:
                 print("还没有拉取源（用 source add 加）")
                 return 0
-            print("没有这个拉取源：%s" % name)
+            print("没有这个拉取源：%s" % name, file=sys.stderr)
             return 1
         failed = False
         for target in targets:

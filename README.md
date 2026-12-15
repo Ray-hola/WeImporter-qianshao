@@ -30,13 +30,15 @@
 
 下面的命令都在**跑 WeImporter 的服务器**上敲，在仓库根目录。库默认在 `runtime/weimporter.sqlite3`，所有命令都能用最前面的 `--db 路径` 换一个。
 
+> **用 [deploy/weimporter.service](deploy/weimporter.service) 常驻的话，下面所有 `python3 -m weimporter …` 命令都要用服务的用户跑**：`sudo -u weimporter python3 -m weimporter …`。root 先敲第一条，库会被建成 root 的 600 文件，`serve`（`User=weimporter`）打不开它，会一直重启。
+
 1. **给每台发端设备发一把上传令牌**（一台一把，可以单独吊销）：
 
    ```bash
    python3 -m weimporter token add upload --name "Ray 的 Mac"
    ```
 
-   令牌**只打印这一次**，请现在复制；库里只存它的 sha256。丢了就再发一把，旧的 `token revoke "Ray 的 Mac"` 吊销，马上生效。
+   令牌**只打印这一次**，请现在复制；库里只存它的 sha256。丢了就再发一把：**名字不能重**（旧的吊销了也不行），要换个名字，比如 `token add upload --name "Ray 的 Mac-2"`，再把旧的 `token revoke "Ray 的 Mac"` 吊销，马上生效；发端那边换上新令牌。
 2. **起服务**（只听 `127.0.0.1:18813`，Ctrl-C 停）：
 
    ```bash
@@ -78,6 +80,7 @@ python3 -m weimporter pull                 # 全部源；只拉一个：--source
 python3 -m weimporter source remove mac
 ```
 
+- 令牌要和发端的令牌一个样：32–128 个字符，只有字母、数字、横线、下划线；贴歪了（多了空白、少了一截）登记时就会拦下来，不会存进去后每次拉取都报「连不上」。
 - 地址写成 `协议://主机[:端口]`，不带账号密码、路径、参数。`https://` 什么主机都行；`http://` 只给本机、内网（10.x、172.16–31.x、192.168.x）和 Tailscale（100.64.0.0/10）：明文会让令牌和全部记录被同一网络里的人看到。
 - `pull` 是一次性命令，要定时就用 [deploy/weimporter-pull.timer](deploy/weimporter-pull.timer)（每分钟，只有登记了拉取源才需要启用）。所有源都没出错退出 0，有任何一个出错退出 1。
 
