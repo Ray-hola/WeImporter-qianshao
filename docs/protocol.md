@@ -1,4 +1,4 @@
-> **副本**：这份是 WeExporter 仓库 `docs/protocol.md`（WeExporter 提交待定）的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
+> **副本**：这份是 WeExporter 仓库 `docs/protocol.md` 在 78e2f9b 的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
 
 # WeExporter ↔ WeImporter 传输协议
 

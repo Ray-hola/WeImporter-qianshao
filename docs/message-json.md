@@ -1,4 +1,4 @@
-> **副本**：这份是 WeExporter 仓库 `docs/message-json.md`（WeExporter 提交待定）的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
+> **副本**：这份是 WeExporter 仓库 `docs/message-json.md` 在 78e2f9b 的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
 
 # 消息 JSON 格式（wechat-message/1）
 
