@@ -1,4 +1,4 @@
-> **副本**：这份是 WeExporter 仓库 `docs/protocol.md` 在 2bbbd44 的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
+> **副本**：这份是 WeExporter 仓库 `docs/protocol.md`（WeExporter 提交待定）的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
 
 # WeExporter ↔ WeImporter 传输协议
 
@@ -10,7 +10,7 @@
 | | 仓库 | 职责 |
 |---|---|---|
 | **发端** | **WeExporter**，就是本仓库（GitHub `Ray-hola/WeExporter`，原 `Ray-hola/wechat-cli`） | 读本机数据（现在是微信），按监控组的条件取历史、取增量，过滤后放进发件流，推给接收端，或开拉取口让接收端来取 |
-| **收端** | **WeImporter（前哨版，qianshao edition）**，现在只有专为前哨做的这一版，第二期，另起仓库（还没建）；以后做成通用接收端时再改名 | **只管接收**发端发来的数据：在前哨的固定网址等推送（被动），或去够得着的发端拉取（主动）；去重落库，交给前哨 |
+| **收端** | **WeImporter（前哨版，qianshao edition）**，仓库 `Ray-hola/WeImporter-qianshao`（里面有这份协议的副本，以本仓库这份为准；前哨从它只听回环的消费口取，见那边的 `docs/consumer.md`）；现在只有专为前哨做的这一版，以后做成通用接收端时再改名 | **只管接收**发端发来的数据：在前哨的固定网址等推送（被动），或去够得着的发端拉取（主动）；去重落库，交给前哨 |
 
 前哨挂在服务器上、有固定网址；发端散落在各台本地设备上（会睡眠、换网络、在 NAT 后面）。所以两端之间用**同一个带确认的发件流**，两种取法：
 
@@ -291,9 +291,9 @@ curl -H "Authorization: Bearer <令牌>" "http://127.0.0.1:8766/v1/feed/next?aft
 
 ## 7. 第二期 WeImporter 要实现的（合约，不在本期实现）
 
-- **收推送**：`POST /v1/records/batches`，体是信封，`Authorization: Bearer <令牌>`。按 `batch_id` 幂等：收下回 202 和回执；同一个 `batch_id`、同样内容再来，还是 202 加第一次的回执；同一个 `batch_id`、内容不一样，409。体超过 1,000,000 字节回 413，格式不对 400 或 422，令牌不对 401 / 403（发端对这几个都会立即搁置，不重试；401 / 403 还会暂停整个目的地）。
-- **「同样内容」的定义**：`source_id` 相同、记录 `id` 的**集合**相同，就是同样内容（也就是 `batch_id` 能按 3.1 复算出来）。`seq`、`kind`、`group` 和记录里各字段的值**不算**：同一批记录可能经两个目的地、在不同时候以不同的 `seq` / `kind` / `group` 到达，记录内容也可能因为发端解析升级而略有不同，这些都回 202（第一次的回执），不要回 409。只有 `source_id` 或 `id` 集合对不上 `batch_id`（发端算错、或被篡改）才回 409。
-- **回执**：`{"batch_id", "total", "imported", "status"}`，和前哨 PR #6 的回执一样。发端只核对 `batch_id`（必须原样回）和 `total`（必须等于 `records` 的条数）；`imported`、`status` 的含义和取值由 WeImporter 的 spec 定。
+- **收推送**：`POST /v1/records/batches`，体是信封，`Authorization: Bearer <令牌>`。按 `batch_id` 幂等：收下回 202 和回执；同一个 `batch_id`、同样内容再来，还是 202，回执的 `batch_id`、`total` 和第一次一样，`imported`、`status` 是现在的进度；同一个 `batch_id`、内容不一样，409。体超过 1,000,000 字节回 413，格式不对 400 或 422，令牌不对 401 / 403（发端对这几个都会立即搁置，不重试；401 / 403 还会暂停整个目的地）。
+- **「同样内容」的定义**：`source_id` 相同、记录 `id` 的**集合**相同，就是同样内容（也就是 `batch_id` 能按 3.1 复算出来）。`seq`、`kind`、`group` 和记录里各字段的值**不算**：同一批记录可能经两个目的地、在不同时候以不同的 `seq` / `kind` / `group` 到达，记录内容也可能因为发端解析升级而略有不同，这些都回 202（这批的回执），不要回 409。只有 `source_id` 或 `id` 集合对不上 `batch_id`（发端算错、或被篡改）才回 409。
+- **回执**：`{"batch_id", "total", "imported", "status"}`，和前哨 PR #6 的回执一样。发端只核对 `batch_id`（必须原样回）和 `total`（必须等于 `records` 的条数）；`imported`、`status` 的含义和取值由 WeImporter 的 spec 定。WeImporter 前哨版：`imported` 是这批里前哨已经确认收下的条数（重复的记录按第一次带来它的那批算），`status` 是 `received`（还没收下）、`pending`（收了一部分）、`imported`（全收了）或 `test`（测试批，没落库）。
 - **拉取器**：对配置的发端拉取口跑第 5 节的 `next` / `ack`。
 - 推的接收口和拉取器**调同一个「幂等收批次」**。
 - **给前哨**：前哨从 WeImporter 取，沿用 PR #6 的 consumer 令牌和 `next` / `receipts`。
