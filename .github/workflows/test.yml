@@ -1,0 +1,40 @@
+# 单测：只用标准库，3.10 是支持的下限，3.12 是常见的服务器版本。不联网、不绑端口（HTTP 走 socketpair）。
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -t .
+
+  # docs/protocol.md 是 WeExporter 那份的副本，以那份为准：去掉开头两行「副本」说明后应逐字相同。
+  # 单独一个 job，副本落后时只有它红，不挡单测。
+  protocol-copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: 和 WeExporter main 的 docs/protocol.md 比对
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/upstream.md" \
+            https://raw.githubusercontent.com/Ray-hola/WeExporter/main/docs/protocol.md
+          awk 'NR==1 && /^> \*\*副本\*\*/ {hdr=1; next} NR==2 && hdr && /^$/ {next} {print}' docs/protocol.md \
+            | diff -u "$RUNNER_TEMP/upstream.md" - \
+            || { echo "::error file=docs/protocol.md::副本和 WeExporter main 的 docs/protocol.md 不一致，照上面的差异同步（顺手改开头写的提交号）"; exit 1; }
