@@ -22,7 +22,7 @@
   python3 -m weimporter prune --keep-days 30
   ```
 
-  只清**前哨已经收下**、且收下超过 N 天的记录的正文。记录 id、批次和回执都留着，所以发端重发、重新回填，也不会再把同一批交给前哨一次。前哨还没取走的不会清。
+  只清**前哨已经收下**、且收下超过 N 天的记录的正文，和**放弃了**（见「给前哨」）、且放弃超过 N 天的批的正文。记录 id、批次和回执都留着，所以发端重发、重新回填，也不会再把同一批交给前哨一次。还在等前哨取的不会清。
 - 前哨拿到完整记录之后，往下游导出时仍受前哨自己的导出合约约束（`config/downstream_export_contract.v1.json` 里 `forbidden_payloads: raw_observation_payload`）：从这里取到的原始载荷不能原样往下游送。
 - 这个仓库若要公开，按前哨的 `SECURITY.md` 先做个人信息专项审核。
 
@@ -68,6 +68,16 @@ python3 -m weimporter token add consumer --name 前哨
 
 前哨怎么取（`next` 一次一批、`receipts` 回报收下几条、没收全 15 分钟后再给）、状态码、推荐的循环、`curl` 例子，都在 [docs/consumer.md](docs/consumer.md)；前哨的开发者照它写消费端。
 
+- **消费令牌同时只能有一把没吊销的**：消费进度全局只有一份，第二把会和前哨抢批，所以 `token add consumer` 在已有一把时会拒绝。换令牌要**先吊销旧的再发新的**（`token revoke 前哨`，再 `token add consumer --name 前哨-2`），然后换到前哨那边；中间前哨会收到 401。
+- **收不全的批最多再给约一天**：同一批回报「没收全」满 96 次（第一次之后每 15 分钟一次），就放弃它、不再给，免得一篇被删的文章每天被白抓 96 次。存着的正文坏了（解不开、转不成 JSON）的批，`next` 直接跳过、记成放弃，不会一直 500 堵住后面的批。放弃了的批在 `status` 里有计数，`batch list` 列出来，`batch requeue <batch_id>` 让它重新排队：
+
+  ```bash
+  python3 -m weimporter batch list
+  python3 -m weimporter batch requeue <batch_id>
+  ```
+
+  正文已经被 `prune` 清掉的批不能重新排队。
+
 ## 拉取（现在没配）
 
 除了等发端推，也可以去发端的拉取口取。这部分代码和测试都有，但**现在没有登记任何拉取源**，所以不需要启用 pull 定时器。
@@ -96,11 +106,14 @@ python3 -m weimporter [--db 路径] source list
 python3 -m weimporter [--db 路径] source remove 名字
 python3 -m weimporter [--db 路径] pull [--source 名字]
 python3 -m weimporter [--db 路径] prune --keep-days N
+python3 -m weimporter [--db 路径] batch list
+python3 -m weimporter [--db 路径] batch requeue BATCH_ID
 python3 -m weimporter [--db 路径] status
 ```
 
 - `token list`：名字、种类、建立时间、吊销时间，不显示令牌。
-- `status`：批次总数、等前哨取的批数和条数、还存着正文的条数、已交给前哨的条数；每把上传令牌最近一次推送的时间；每个拉取源最近一次的结果。只有计数和时间，没有记录内容。前哨一直不来取，积压在这里看得到。
+- `status`：批次总数、等前哨取的批数和条数、放弃了的批数和条数（其中正文坏了的几批）、还存着正文的条数、已交给前哨的条数；每把上传令牌最近一次推送的时间；每个拉取源最近一次的结果。只有计数和时间，没有记录内容。前哨一直不来取，积压在这里看得到；放弃了的不算在「等前哨取」里。
+- `batch list`：放弃了的批：`batch_id`、收到和放弃的时间、原因、没收全几次、收下几条/共几条、正文还在不在。`batch requeue`：把其中一批重新排队，次数归零。
 - 命令输出里给人看的时间都是台北时间。
 
 ## 部署

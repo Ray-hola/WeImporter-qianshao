@@ -4,9 +4,11 @@ from __future__ import annotations
 import glob
 import hashlib
 import unittest
+from unittest import mock
 
 from tests.helpers import make_envelope
 from tests.test_store import A_IDS, B_IDS, C_IDS, StoreTestBase
+from weimporter import store as store_mod
 
 DAY = 86400
 
@@ -51,6 +53,22 @@ class TokenTest(StoreTestBase):
                 self.assertTrue(str(cm.exception))
         self.store.add_token("upload", "n" * 64)  # 64 个字符可以
         self.assertEqual(self.count("tokens"), 2)
+
+    def test_only_one_consumer_token(self):
+        self.store.add_token("consumer", "前哨")
+        with self.assertRaises(ValueError) as cm:
+            self.store.add_token("consumer", "前哨-2")
+        msg = str(cm.exception)
+        self.assertIn("「前哨」", msg)
+        self.assertIn("先吊销旧的（token revoke 前哨）", msg)
+        self.assertEqual([t["name"] for t in self.store.list_tokens()], ["前哨"])
+        for i in range(3):  # 上传令牌不限
+            self.store.add_token("upload", "设备%d" % i)
+        self.store.revoke_token("前哨")
+        new = self.store.add_token("consumer", "前哨-2")  # 吊销了旧的就能发
+        self.assertEqual(self.store.check_token("consumer", new), "前哨-2")
+        with self.assertRaises(ValueError):
+            self.store.add_token("consumer", "前哨-3")
 
     def test_list_tokens_no_secret(self):
         t = self.store.add_token("consumer", "乙", now=2)
@@ -154,6 +172,25 @@ class PruneStatsTest(StoreTestBase):
         # 被清过正文的批，发端回执仍然是收下
         self.assertEqual(self.store.receipt(a["batch_id"])["status"], "imported")
 
+    def test_prune_given_up(self):
+        # 放弃了的批：放弃满 keep_days 天也清；还在排队的不清；清过的不能再重新排队
+        a, b = make_envelope(ids=A_IDS), make_envelope(ids=["10000001@chatroom:7"])
+        self.store.ingest(a, "x", now=0)
+        self.store.ingest(b, "x", now=0)
+        with mock.patch.object(store_mod, "MAX_ATTEMPTS", 1):
+            self.store.confirm(a["batch_id"], 1, now=10)
+        self.assertEqual(self.store.prune(30, now=30 * DAY + 10), 0)  # 严格早于
+        self.assertEqual(self.store.prune(30, now=30 * DAY + 11), 2)
+        self.assertEqual(self.rows("SELECT record_id FROM records WHERE body IS NULL ORDER BY record_id"),
+                         [(i,) for i in A_IDS])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM records WHERE delivered_at IS NOT NULL"), [(0,)])
+        self.assertFalse(self.store.given_up_batches()[0]["bodies_kept"])
+        with self.assertRaises(ValueError) as cm:
+            self.store.requeue(a["batch_id"])
+        self.assertIn("prune", str(cm.exception))
+        self.assertEqual(self.store.stats()["given_up_batches"], 1)
+        self.assertEqual(self.store.next_batch(now=40 * DAY)["batch_id"], b["batch_id"])  # B 没动
+
     def test_prune_rejects_zero(self):
         for bad in (0, -1, True, 1.5, "30"):
             with self.subTest(bad):
@@ -177,13 +214,15 @@ class PruneStatsTest(StoreTestBase):
         self.store.ingest(b, "pull:s", now=200)
         self.store.confirm(a["batch_id"], 2, now=300)
         s = self.store.stats()
-        self.assertEqual({k: s[k] for k in ("batches", "waiting_batches", "waiting_records",
-                                            "stored_bodies", "delivered")},
-                         {"batches": 2, "waiting_batches": 1, "waiting_records": 1,
-                          "stored_bodies": 3, "delivered": 2})
+        self.assertEqual({k: s[k] for k in ("batches", "waiting_batches", "waiting_records", "given_up_batches",
+                                            "given_up_records", "given_up_bad_body", "stored_bodies",
+                                            "delivered")},
+                         {"batches": 2, "waiting_batches": 1, "waiting_records": 1, "given_up_batches": 0,
+                          "given_up_records": 0, "given_up_bad_body": 0, "stored_bodies": 3, "delivered": 2})
         self.assertEqual(s["last_push"], {"Ray 的 Mac": 100})
         self.assertEqual(s["sources"], self.store.list_sources())
-        self.assertEqual(set(s), {"batches", "waiting_batches", "waiting_records", "stored_bodies",
+        self.assertEqual(set(s), {"batches", "waiting_batches", "waiting_records", "given_up_batches",
+                                  "given_up_records", "given_up_bad_body", "stored_bodies",
                                   "delivered", "last_push", "sources"})
         self.assertNotIn("一段文字", repr(s))
         self.assertNotIn("secret-token", repr(s))

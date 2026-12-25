@@ -89,7 +89,10 @@ CREATE TABLE batches (
   owned       INTEGER NOT NULL,           -- 这批第一次带来的记录条数（交给前哨的就是这些）
   confirmed   INTEGER NOT NULL DEFAULT 0, -- 前哨回报收下的条数（只增不减）
   retry_at    INTEGER NOT NULL DEFAULT 0, -- 前哨下次能取到它的时间
-  done_at     INTEGER                     -- 前哨全收了（owned 为 0 的批建好就是 done）
+  done_at     INTEGER,                    -- 前哨全收了（owned 为 0 的批建好就是 done）
+  attempts    INTEGER NOT NULL DEFAULT 0, -- 前哨回报没收全的次数（12-25 加）
+  given_up    TEXT,                       -- 放弃的原因：'attempts' | 'bad_body'；NULL 是没放弃（12-25 加）
+  given_up_at INTEGER                     -- 放弃的时间（12-25 加）
 );
 CREATE INDEX batches_todo ON batches (done_at, retry_at);
 
@@ -133,6 +136,7 @@ CREATE TABLE sources (                    -- 拉取源
 - 记录 `body` 是收到的记录对象原样序列化（`ensure_ascii=False`、紧凑分隔符），不删字段。
 - 一批的 `source_id` 只有一个，所以 `batch_records` 不存 `source_id`，要和 `records` 对上时经 `batches.source_id` 连。
 - 同一批重发（不同的 `seq` / `kind` / `group` / `origin`）时，批次行以第一次为准，不改；记录也以第一次为准，不覆盖。
+- `attempts`、`given_up`、`given_up_at` 是 12-25 加的：旧库在 `Store` 打开时用 `ALTER TABLE` 补上（拿着写锁、只补缺的列），已有的批从 0 次算起。
 
 ## 6. 幂等收批次 `ingest(envelope, origin) -> (status, body)`
 
@@ -194,7 +198,9 @@ CREATE TABLE sources (                    -- 拉取源
 
 ### 8.1 `GET /v1/consumer/next`
 
-挑一批：`done_at IS NULL AND owned > 0 AND retry_at <= now`，按收到的先后（rowid）取最早一批。
+挑一批：`done_at IS NULL AND given_up IS NULL AND owned > 0 AND retry_at <= now`，按收到的先后（rowid）取最早一批。
+
+挑中的批先拼好回应、试着序列化一遍 `{"batch": …}`：正文解不开、或者转不成 JSON（比如嵌套太深，回应时再包一层就超出递归深度），就记 `given_up = 'bad_body'`，接着挑下一批（12-25 加；不然它排在最前面，`next` 会一直 500，后面的批全堵住）。
 
 ```json
 {"batch": {"batch_id": "…", "source_id": "wechat-05ff5a4fa2a2", "schema": "wechat-message/1",
@@ -204,14 +210,15 @@ CREATE TABLE sources (                    -- 拉取源
 
 - `records` 只放这批第一次带来的记录（`owner_batch` 是这批的），按 `timestamp`、`id` 排；`total` 就是给的条数。前哨不会从两批里拿到同一条。
 - 没有可取的回 `{"batch": null}`。
-- 没回报之前，每次 `next` 都还给这一批（只有前哨一个消费端）。
+- 没回报之前，每次 `next` 都还给这一批（只有前哨一个消费端；12-25 起 `token add consumer` 在已有一把没吊销的消费令牌时拒绝）。`next` 只读，不计次数。
 
 ### 8.2 `POST /v1/consumer/receipts`
 
 体恰好是 `{"batch_id": "<64 位十六进制>", "imported": k}`，`k` 是整数（不收布尔），`0 ≤ k ≤ total`（这里的 `total` 是 `owned`）；别的都回 400。`batch_id` 没有回 404 `{"error": "没有这一批"}`。
 
 - `k == total`：`done_at = now`，这批带来的记录全部记上 `delivered_at = now`。
-- `k < total`：`confirmed = max(confirmed, k)`，`retry_at = now + 900`（15 分钟后再给）。
+- `k < total`：`confirmed = max(confirmed, k)`，`retry_at = now + 900`（15 分钟后再给）。回报前的 `retry_at <= now`（这批已经到了能再给的时候）才 `attempts += 1`，所以 15 分钟内重发同一个回报不多算；`attempts` 满 96（`MAX_ATTEMPTS`，第一次之后约一天）就记 `given_up = 'attempts'`、`given_up_at = now`，不再给（12-25 加）。
+- 已经放弃的批再回报：`k == total` 照样算收全（并清掉 `given_up`）；`k < total` 只记 `confirmed`，不排重给、不计次数。
 - 已经收全的批再回报：不变，照样回当前状态。进度只往前走。
 - 返回 `{"batch_id", "total", "imported", "status"}`：`total = owned`；`imported` 收全了是 `owned`，否则是 `confirmed`；`status` 按第 6.1 节同样的规则从 `imported` 和 `total` 推出来。
 
@@ -269,13 +276,16 @@ python3 -m weimporter [--db PATH] source list
 python3 -m weimporter [--db PATH] source remove 名字
 python3 -m weimporter [--db PATH] pull [--source 名字]
 python3 -m weimporter [--db PATH] prune --keep-days N
+python3 -m weimporter [--db PATH] batch list
+python3 -m weimporter [--db PATH] batch requeue BATCH_ID
 python3 -m weimporter [--db PATH] status
 ```
 
-- `token add`：名字 1–64 个字符；令牌是 `secrets.token_urlsafe(32)`（43 个 URL 安全字符），**只打印这一次**，提示「请现在复制，之后看不到」；库里存 sha256 十六进制。名字已有就报错。
+- `token add`：名字 1–64 个字符；令牌是 `secrets.token_urlsafe(32)`（43 个 URL 安全字符），**只打印这一次**，提示「请现在复制，之后看不到」；库里存 sha256 十六进制。名字已有就报错。`consumer` 已有一把没吊销的就报错，叫人先吊销旧的（12-25 加；消费进度只有一份）。
 - `token list`：名字、种类、建立时间、吊销时间（不显示令牌和哈希）。`token revoke`：设 `revoked_at`，马上生效。
-- `prune`：**只手动跑，不配定时器**。`body` 不为空、`delivered_at` 早于 `now - keep_days × 86400` 的记录，`body` 置空。`--keep-days` 必填（没有默认值），至少 1。批次、`batch_records`、记录 id 一直留着，所以发端重发、重新回填都不会再交给前哨一次。打印清掉几条。
-- `status`：批次总数、等前哨取的批数和条数、还存着正文的条数、已交给前哨的条数；每把上传令牌最近一次推送的时间；每个拉取源最近一次的结果。只有计数和时间，没有内容。
+- `prune`：**只手动跑，不配定时器**。`body` 不为空、`delivered_at` 早于 `now - keep_days × 86400` 的记录，以及 `given_up_at` 早于同一时间的批带来的记录（12-25 加），`body` 置空。`--keep-days` 必填（没有默认值），至少 1。批次、`batch_records`、记录 id 一直留着，所以发端重发、重新回填都不会再交给前哨一次。打印清掉几条。
+- `status`：批次总数、等前哨取的批数和条数（不含放弃了的）、放弃了的批数和条数（其中正文坏了的批数）、还存着正文的条数、已交给前哨的条数；每把上传令牌最近一次推送的时间；每个拉取源最近一次的结果。只有计数和时间，没有内容。
+- `batch list`：放弃了的批（`batch_id`、收到和放弃的时间、原因、没收全几次、收下/共几条、正文还在不在）。`batch requeue`：放弃了的批重新排队（`attempts` 归零、`retry_at = 0`）；没放弃、或正文已被 `prune` 清掉的报错（12-25 加）。
 - 输出和报错都是中文；给人看的时间用台北时间。
 
 ## 12. 部署示例（`deploy/`，不碰真服务器）

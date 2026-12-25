@@ -1,4 +1,4 @@
-"""命令行：serve | pull | prune | token … | source … | status（spec §11）。
+"""命令行：serve | pull | prune | token … | source … | batch … | status（spec §11）。
 
 输出和报错都是中文，给人看的时间用台北时间。任何输出里都没有记录内容；
 令牌原文只在 `token add` 时打印这一次。
@@ -13,7 +13,7 @@ from getpass import getpass
 from pathlib import Path
 
 from . import puller, server, taipei
-from .store import DEFAULT_DB, Store
+from .store import DEFAULT_DB, GIVE_UP, Store
 
 
 class _Parser(argparse.ArgumentParser):
@@ -126,10 +126,38 @@ def _source_remove(store: Store, args) -> int:
     return 0
 
 
+def _batch_list(store: Store, args) -> int:
+    batches = store.given_up_batches()
+    if not batches:
+        print("没有放弃了的批")
+        return 0
+    _table(("batch_id", "收到（台北）", "放弃（台北）", "原因", "没收全几次", "收下/共", "正文"),
+           [(b["batch_id"], taipei(b["received_at"]), taipei(b["given_up_at"]), GIVE_UP[b["given_up"]],
+             b["attempts"], "%d/%d" % (b["confirmed"], b["owned"]), "还在" if b["bodies_kept"] else "已清")
+            for b in batches])
+    print()
+    print("要再给前哨：batch requeue <batch_id>（正文已清的不能再给）")
+    return 0
+
+
+def _batch_requeue(store: Store, args) -> int:
+    if not store.requeue(args.batch_id):
+        print("没有这一批：%s" % args.batch_id, file=sys.stderr)
+        return 1
+    print("已重新排队：%s（次数归零，前哨下次取时按收到的先后再给）" % args.batch_id)
+    return 0
+
+
 def _status(store: Store, args) -> int:
     s = store.stats()
     print("批次总数：%d" % s["batches"])
     print("等前哨取：%d 批，%d 条" % (s["waiting_batches"], s["waiting_records"]))
+    print("放弃了：%d 批，%d 条" % (s["given_up_batches"], s["given_up_records"]), end="")
+    if s["given_up_batches"]:
+        bad = "，其中正文坏了 %d 批" % s["given_up_bad_body"] if s["given_up_bad_body"] else ""
+        print("（不再给前哨%s；batch list 看是哪几批，batch requeue 重新排队）" % bad)
+    else:
+        print()
     print("还存着正文：%d 条" % s["stored_bodies"])
     print("已交给前哨：%d 条" % s["delivered"])
     uploads = [t for t in store.list_tokens() if t["kind"] == "upload"]
@@ -188,7 +216,13 @@ def _parser() -> argparse.ArgumentParser:
     sp = leaf(ssub, "remove", _source_remove, "删掉一个拉取源")
     sp.add_argument("name", help="拉取源的名字")
 
-    leaf(sub, "status", _status, "状态：批次、积压、令牌最近推送、拉取源最近结果（只有计数和时间）")
+    bat = sub.add_parser("batch", help="放弃了的批：list / requeue", description="放弃了的批：list / requeue")
+    bsub = bat.add_subparsers(dest="action", required=True, metavar="动作")
+    leaf(bsub, "list", _batch_list, "列出放弃了、不再给前哨的批（只有 batch_id、计数和时间）")
+    sp = leaf(bsub, "requeue", _batch_requeue, "把一批放弃了的重新排队，再给前哨")
+    sp.add_argument("batch_id", help="batch list 里的 batch_id")
+
+    leaf(sub, "status", _status, "状态：批次、积压、放弃了的批、令牌最近推送、拉取源最近结果（只有计数和时间）")
     return p
 
 

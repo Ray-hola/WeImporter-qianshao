@@ -486,6 +486,20 @@ class ConsumerTest(ServerTestBase):
         self.assertEqual(self.push(env), (202, {"batch_id": env["batch_id"], "total": 2, "imported": 2,
                                                 "status": "imported"}))
 
+    def test_next_skips_batch_with_bad_body(self):
+        # 正文坏了的批排在最前面：next 不 500，跳过它给下一批；这批记成放弃
+        bad, good = make_envelope(ids=A_IDS), make_envelope(ids=B_IDS)
+        self.push(bad)
+        self.push(good)
+        with contextlib.closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("UPDATE records SET body = '{\"坏' WHERE owner_batch = ?", (bad["batch_id"],))
+        s, payload = self.next()
+        self.assertEqual((s, payload["batch"]["batch_id"]), (200, good["batch_id"]))
+        self.assertEqual([(b["batch_id"], b["given_up"]) for b in self.store.given_up_batches()],
+                         [(bad["batch_id"], "bad_body")])
+        self.assertEqual(self.receipt({"batch_id": good["batch_id"], "imported": 1})[0], 200)
+        self.assertEqual(self.next(), (200, {"batch": None}))
+
     def test_partial_receipt(self):
         env = make_envelope(ids=A_IDS)
         self.push(env)

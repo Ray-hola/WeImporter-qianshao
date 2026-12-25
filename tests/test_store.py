@@ -10,10 +10,11 @@ import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import make_envelope, make_record
 from weimporter import store as store_mod
-from weimporter.store import RETRY_SEC, Store
+from weimporter.store import MAX_ATTEMPTS, RETRY_SEC, Store
 
 A_IDS = ["10000001@chatroom:1", "10000001@chatroom:2"]
 B_IDS = ["10000001@chatroom:2", "10000001@chatroom:3"]
@@ -330,6 +331,145 @@ class StoreCoreTest(StoreTestBase):
         s = store_mod.status_of
         self.assertEqual([s(0, 3), s(1, 3), s(2, 3), s(3, 3)], ["received", "pending", "pending", "imported"])
         self.assertEqual(s(0, 0), "imported")  # 全是重复的批：没有要交的，算收全
+
+
+OLD_BATCHES_SQL = """CREATE TABLE batches (
+  batch_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, schema TEXT NOT NULL, kind TEXT NOT NULL,
+  grp TEXT NOT NULL, seq INTEGER NOT NULL, total INTEGER NOT NULL, origin TEXT NOT NULL,
+  received_at INTEGER NOT NULL, owned INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER NOT NULL DEFAULT 0, done_at INTEGER)"""  # 3eb56e3 之前建的库就是这样
+
+
+class GiveUpTest(StoreTestBase):
+    """没收全满 MAX_ATTEMPTS 次就放弃；正文坏了的批放弃并跳过，不让 next 抛错；放弃了的能重新排队。"""
+
+    def given_up(self, batch_id):
+        return self.rows("SELECT attempts, given_up, given_up_at FROM batches WHERE batch_id = ?", (batch_id,))[0]
+
+    def test_gives_up_after_max_attempts(self):
+        a, b = make_envelope(ids=A_IDS), make_envelope(ids=["10000001@chatroom:7"])
+        self.store.ingest(a, "x", now=1)
+        self.store.ingest(b, "x", now=2)
+        now = 1000
+        for i in range(MAX_ATTEMPTS):  # 每 15 分钟给一次 A，每次都只收下 1 条
+            self.assertEqual(self.store.next_batch(now=now)["batch_id"], a["batch_id"], i)
+            st, r = self.store.confirm(a["batch_id"], 1, now=now)
+            self.assertEqual((st, r["imported"], r["status"]), (200, 1, "pending"))  # 回应的形状不变
+            if i == MAX_ATTEMPTS - 2:
+                self.assertEqual(self.given_up(a["batch_id"]), (MAX_ATTEMPTS - 1, None, None))
+            now += RETRY_SEC
+        last = now - RETRY_SEC
+        self.assertLessEqual(abs(last - 1000 - 86400), RETRY_SEC)  # 第一次之后约一天
+        self.assertEqual(self.given_up(a["batch_id"]), (MAX_ATTEMPTS, "attempts", last))
+        self.assertEqual(self.store.next_batch(now=10 ** 9)["batch_id"], b["batch_id"])  # A 不再给
+        self.assertEqual(self.store.receipt(a["batch_id"])["status"], "received")  # 发端回执不变
+        s = self.store.stats()
+        self.assertEqual((s["waiting_batches"], s["waiting_records"], s["given_up_batches"],
+                          s["given_up_records"], s["given_up_bad_body"]), (1, 1, 1, 2, 0))
+
+    def test_resent_receipt_does_not_count(self):
+        a = make_envelope(ids=A_IDS)
+        self.store.ingest(a, "x", now=1)
+        self.store.confirm(a["batch_id"], 0, now=1000)
+        self.store.confirm(a["batch_id"], 0, now=1001)  # 同一个回报重发：还没到再给的时候，不算
+        self.assertEqual(self.rows("SELECT attempts, retry_at FROM batches"), [(1, 1001 + RETRY_SEC)])
+        self.store.confirm(a["batch_id"], 0, now=1001 + RETRY_SEC)
+        self.assertEqual(self.rows("SELECT attempts FROM batches"), [(2,)])
+
+    def test_receipt_after_give_up(self):
+        a = make_envelope(ids=A_IDS)
+        self.store.ingest(a, "x", now=1)
+        with mock.patch.object(store_mod, "MAX_ATTEMPTS", 2):
+            self.store.confirm(a["batch_id"], 0, now=10)
+            self.store.confirm(a["batch_id"], 0, now=10 + RETRY_SEC)
+            self.assertEqual(self.given_up(a["batch_id"]), (2, "attempts", 10 + RETRY_SEC))
+            # 没收全：只记进度，不再排重给、不再计数
+            st, r = self.store.confirm(a["batch_id"], 1, now=10 ** 6)
+            self.assertEqual((st, r["imported"], r["status"]), (200, 1, "pending"))
+            self.assertEqual(self.rows("SELECT confirmed, retry_at, attempts, given_up FROM batches"),
+                             [(1, 10 + RETRY_SEC, 2, "attempts")])
+            self.assertIsNone(self.store.next_batch(now=10 ** 9))
+            # 收全：照样算完成，不再算放弃
+            self.assertEqual(self.store.confirm(a["batch_id"], 2, now=10 ** 6 + 1)[1]["status"], "imported")
+        self.assertEqual(self.rows("SELECT done_at, given_up, given_up_at FROM batches"), [(10 ** 6 + 1, None, None)])
+        self.assertEqual(self.rows("SELECT DISTINCT delivered_at FROM records"), [(10 ** 6 + 1,)])
+        self.assertEqual(self.store.stats()["given_up_batches"], 0)
+
+    def test_requeue(self):
+        a, b = make_envelope(ids=A_IDS), make_envelope(ids=["10000001@chatroom:7"])
+        self.store.ingest(a, "x", now=1)
+        self.store.ingest(b, "x", now=2)
+        self.assertFalse(self.store.requeue("0" * 64))
+        with self.assertRaises(ValueError) as cm:  # 还在排队的
+            self.store.requeue(a["batch_id"])
+        self.assertIn("没有被放弃", str(cm.exception))
+        with mock.patch.object(store_mod, "MAX_ATTEMPTS", 1):
+            self.store.confirm(a["batch_id"], 1, now=10)
+        self.assertEqual(self.store.next_batch(now=10 ** 9)["batch_id"], b["batch_id"])
+        self.assertEqual(self.store.given_up_batches(), [
+            {"batch_id": a["batch_id"], "received_at": 1, "given_up": "attempts", "given_up_at": 10,
+             "attempts": 1, "owned": 2, "confirmed": 1, "bodies_kept": True}])
+        self.assertTrue(self.store.requeue(a["batch_id"]))
+        self.assertEqual(self.rows("SELECT attempts, given_up, given_up_at, retry_at, confirmed FROM batches"
+                                   " WHERE batch_id = ?", (a["batch_id"],)), [(0, None, None, 0, 1)])
+        self.assertEqual(self.store.next_batch(now=11)["batch_id"], a["batch_id"])  # 马上又给，排在 B 前面
+        self.assertEqual(self.store.given_up_batches(), [])
+        self.store.confirm(a["batch_id"], 2, now=12)
+        with self.assertRaises(ValueError):  # 已经收全的
+            self.store.requeue(a["batch_id"])
+
+    def test_bad_body_is_given_up_not_raised(self):
+        bad, deep, good = (make_envelope(ids=[i]) for i in ("10000001@chatroom:1", "10000001@chatroom:2",
+                                                            "10000001@chatroom:3"))
+        for i, env in enumerate((bad, deep, good)):
+            self.store.ingest(env, "x", now=i)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE records SET body = '{\"坏' WHERE owner_batch = ?", (bad["batch_id"],))
+            db.execute("UPDATE records SET body = ? WHERE owner_batch = ?",
+                       ("[" * 200_000 + "]" * 200_000, deep["batch_id"]))  # 解析时超出递归深度
+        self.assertEqual(self.store.next_batch(now=50)["batch_id"], good["batch_id"])
+        self.assertEqual(self.given_up(bad["batch_id"]), (0, "bad_body", 50))
+        self.assertEqual(self.given_up(deep["batch_id"]), (0, "bad_body", 50))
+        s = self.store.stats()
+        self.assertEqual((s["waiting_batches"], s["given_up_batches"], s["given_up_bad_body"]), (1, 2, 2))
+        self.store.confirm(good["batch_id"], 1, now=60)
+        self.assertIsNone(self.store.next_batch(now=70))
+
+    def test_unserializable_batch_is_given_up(self):
+        # 正文解得开、但整批转不成 JSON（比如嵌套太深，回应时再包一层就超出递归深度）
+        a, b = make_envelope(ids=A_IDS), make_envelope(ids=["10000001@chatroom:7"])
+        self.store.ingest(a, "x", now=1)
+        self.store.ingest(b, "x", now=2)
+        real = store_mod._dumps
+
+        def dumps(obj):
+            if isinstance(obj, dict) and isinstance(obj.get("batch"), dict) \
+                    and obj["batch"]["batch_id"] == a["batch_id"]:
+                raise RecursionError
+            return real(obj)
+
+        with mock.patch.object(store_mod, "_dumps", dumps):
+            self.assertEqual(self.store.next_batch(now=5)["batch_id"], b["batch_id"])
+        self.assertEqual(self.given_up(a["batch_id"]), (0, "bad_body", 5))
+
+    def test_old_db_gets_new_columns(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TABLE batches")
+            db.execute(OLD_BATCHES_SQL)
+            db.execute("INSERT INTO batches (batch_id, source_id, schema, kind, grp, seq, total, origin,"
+                       " received_at, owned, retry_at) VALUES ('old', 's', 'wechat-message/1', 'live', '{}',"
+                       " 1, 1, 'x', 1, 1, 7)")
+        store = Store(self.path)
+        cols = [r[1] for r in self.rows("PRAGMA table_info(batches)")]
+        self.assertEqual(cols[-3:], ["attempts", "given_up", "given_up_at"])
+        self.assertEqual(self.rows("SELECT retry_at, attempts, given_up, given_up_at FROM batches"),
+                         [(7, 0, None, None)])
+        Store(self.path)  # 再打开一次：不重复补
+        self.assertEqual(len(self.rows("PRAGMA table_info(batches)")), len(cols))
+        a = make_envelope(ids=A_IDS)
+        store.ingest(a, "x", now=10)
+        store.confirm(a["batch_id"], 1, now=20)
+        self.assertEqual(self.given_up(a["batch_id"]), (1, None, None))
 
 
 if __name__ == "__main__":

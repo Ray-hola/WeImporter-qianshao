@@ -4,19 +4,21 @@ from __future__ import annotations
 import io
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from tests.helpers import make_envelope
 from weimporter import __main__ as cli
+from weimporter import store as store_mod
 from weimporter import taipei
-from weimporter.store import DEFAULT_DB, Store
+from weimporter.store import DEFAULT_DB, GIVE_UP, Store
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
@@ -86,6 +88,19 @@ class TokenCommandTest(CliTestBase):
         self.assertNotEqual(self.run_cli("token", "add", "admin", "--name", "乙")[0], 0)  # 种类不对
         self.assertNotEqual(self.run_cli("token", "add", "upload")[0], 0)  # 没给 --name
         self.assertEqual([t["name"] for t in self.store().list_tokens()], ["甲"])
+
+    def test_second_consumer_token_refused(self):
+        self.assertEqual(self.run_cli("token", "add", "consumer", "--name", "前哨")[0], 0)
+        code, out, err = self.run_cli("token", "add", "consumer", "--name", "前哨-2")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("只能有一个消费端", err)
+        self.assertIn("先吊销旧的（token revoke 前哨）", err)
+        self.assertNotRegex(err, TOKEN)
+        self.assertEqual(self.run_cli("token", "add", "upload", "--name", "甲")[0], 0)  # 上传令牌照发
+        self.assertEqual(self.run_cli("token", "revoke", "前哨")[0], 0)
+        code, out, err = self.run_cli("token", "add", "consumer", "--name", "前哨-2")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.store().check_token("consumer", TOKEN.findall(out)[0]), "前哨-2")
 
     def test_token_list_empty_and_revoked(self):
         code, out, _ = self.run_cli("token", "list")
@@ -268,6 +283,7 @@ class StatusCommandTest(CliTestBase):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("批次总数：0", out)
         self.assertIn("等前哨取：0 批，0 条", out)
+        self.assertIn("放弃了：0 批，0 条\n", out)
         self.assertIn("还存着正文：0 条", out)
         self.assertIn("已交给前哨：0 条", out)
         self.assertEqual(stat.S_IMODE(os.stat(self.db).st_mode), 0o600)
@@ -301,6 +317,58 @@ class StatusCommandTest(CliTestBase):
         _, out, _ = self.run_cli("status")
         self.assertIn("等前哨取：0 批，0 条", out)
         self.assertIn("已交给前哨：2 条", out)
+
+
+class BatchCommandTest(CliTestBase):
+    def give_up(self, env, why="attempts"):
+        s = self.store()
+        s.ingest(env, "甲", now=1797133400)
+        if why == "attempts":
+            with mock.patch.object(store_mod, "MAX_ATTEMPTS", 1):
+                s.confirm(env["batch_id"], 1, now=1797133500)
+        else:
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("UPDATE records SET body = '{' WHERE owner_batch = ?", (env["batch_id"],))
+            s.next_batch(now=1797133500)
+
+    def test_status_and_list_show_given_up(self):
+        code, out, err = self.run_cli("batch", "list")
+        self.assertEqual((code, out, err), (0, "没有放弃了的批\n", ""))
+        a, b = make_envelope(), make_envelope(ids=["10000001@chatroom:7"])
+        self.give_up(a)
+        self.give_up(b, why="bad_body")
+        code, out, err = self.run_cli("status")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("等前哨取：0 批，0 条", out)
+        self.assertIn("放弃了：2 批，3 条（不再给前哨，其中正文坏了 1 批；batch list 看是哪几批，batch requeue 重新排队）",
+                      out)
+        code, out, err = self.run_cli("batch", "list")
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        row_a = next(line for line in lines if line.startswith(a["batch_id"]))
+        for want in (taipei(1797133400), taipei(1797133500), GIVE_UP["attempts"], "1/2", "还在"):
+            self.assertIn(want, row_a)
+        self.assertIn(GIVE_UP["bad_body"], next(line for line in lines if line.startswith(b["batch_id"])))
+        self.assertIn("batch requeue", out)
+        for secret in ("一段文字", "张三", "群名", "情报", "10000001@chatroom", "wxid_abc"):
+            self.assertNotIn(secret, out)
+
+    def test_requeue(self):
+        env = make_envelope()
+        self.give_up(env)
+        code, out, err = self.run_cli("batch", "requeue", env["batch_id"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(env["batch_id"], out)
+        self.assertEqual(self.store().next_batch()["batch_id"], env["batch_id"])
+        _, out, _ = self.run_cli("status")
+        self.assertIn("等前哨取：1 批，2 条", out)
+        code, out, err = self.run_cli("batch", "requeue", env["batch_id"])  # 已经不是放弃了的
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("没有被放弃", err)
+        code, out, err = self.run_cli("batch", "requeue", "0" * 64)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("没有这一批", err)
+        self.assertNotEqual(self.run_cli("batch", "requeue")[0], 0)  # 没给 batch_id
 
 
 class ServeCommandTest(CliTestBase):

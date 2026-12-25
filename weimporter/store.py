@@ -1,4 +1,4 @@
-"""store：SQLite 存储。建库、幂等收批次、回执、前哨取；令牌、拉取源、清理、状态。
+"""store：SQLite 存储。建库、幂等收批次、回执、前哨取（含放弃和重新排队）；令牌、拉取源、清理、状态。
 
 每个公开方法自己开连接、自己提交；写路径是一个 BEGIN IMMEDIATE 事务（串行）。
 """
@@ -17,6 +17,10 @@ from .envelope import EnvelopeError, check
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "runtime" / "weimporter.sqlite3"
 RETRY_SEC = 900  # 前哨没收全，多久后再给它
+# 前哨回报没收全满这么多次就放弃这批，不再给。96 次：第一次之后每 15 分钟再给一次，约一天（23 小时 45 分）。
+# 一天里前哨各种临时故障（断网、对方限流、发版）都该好了；还收不全的多半永远收不全（文章被删之类），
+# 再给只是每天 96 次白抓（可能是付费调用），记录也永远 prune 不掉。要再给就用 batch requeue。
+MAX_ATTEMPTS = 96
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS batches (
@@ -32,7 +36,10 @@ CREATE TABLE IF NOT EXISTS batches (
   owned       INTEGER NOT NULL,
   confirmed   INTEGER NOT NULL DEFAULT 0,
   retry_at    INTEGER NOT NULL DEFAULT 0,
-  done_at     INTEGER
+  done_at     INTEGER,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  given_up    TEXT,
+  given_up_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS batches_todo ON batches (done_at, retry_at);
 
@@ -71,6 +78,16 @@ CREATE TABLE IF NOT EXISTS sources (
   last_error  TEXT
 );
 """
+
+# 旧库的 batches 没有这几列：建库时补上（新库在上面的 CREATE TABLE 里已经有）。
+# attempts：前哨回报没收全的次数；given_up：放弃的原因（GIVE_UP 的键），NULL 是没放弃。
+_ADDED_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("given_up", "TEXT"), ("given_up_at", "INTEGER"))
+GIVE_UP = {"attempts": "回报没收全满 %d 次" % MAX_ATTEMPTS, "bad_body": "正文坏了（解不开或转不成 JSON）"}
+
+
+def _missing_columns(db: sqlite3.Connection) -> list[tuple[str, str]]:
+    have = {row[1] for row in db.execute("PRAGMA table_info(batches)")}
+    return [(column, decl) for column, decl in _ADDED_COLUMNS if column not in have]
 
 
 def _now(now: int | None) -> int:
@@ -136,6 +153,11 @@ class Store:
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")  # WAL 只在建库时设一次，写在库文件里
             db.executescript(_SCHEMA_SQL)
+            missing = _missing_columns(db)
+        if missing:  # 只有旧库才拿写锁
+            with self._tx() as db:  # 拿着写锁再看一遍，两个进程同时打开旧库也只补一次
+                for column, decl in _missing_columns(db):
+                    db.execute("ALTER TABLE batches ADD COLUMN %s %s" % (column, decl))
 
     def _connect(self) -> sqlite3.Connection:
         # isolation_level=None：不让 sqlite3 模块自己开事务，事务由下面两个方法显式管
@@ -208,49 +230,104 @@ class Store:
     # ---- 给前哨 ----
 
     def next_batch(self, now: int | None = None) -> dict | None:
-        """spec §8.1：最早一批没收全、到了重试时间的；只带这批第一次带来的记录。"""
+        """spec §8.1：最早一批没收全、没放弃、到了重试时间的；只带这批第一次带来的记录。
+
+        正文解不开、或者整批转不成 JSON（比如嵌套太深，回应时再包一层就超出递归深度）的批，
+        记成放弃（bad_body）、接着看下一批：不然它排在最前面，/next 会一直 500，后面的批全堵住。"""
         now = _now(now)
-        with self._read() as db:
-            row = db.execute(
-                "SELECT batch_id, source_id, schema, kind, grp, seq, received_at FROM batches"
-                " WHERE done_at IS NULL AND owned > 0 AND retry_at <= ? ORDER BY rowid LIMIT 1",
-                (now,)).fetchone()
-            if row is None:
-                return None
-            batch_id, source_id, schema, kind, grp, seq, received_at = row
-            records = [json.loads(body) for (body,) in db.execute(
-                "SELECT body FROM records WHERE owner_batch = ? AND body IS NOT NULL"
-                " ORDER BY timestamp, record_id", (batch_id,))]
-        return {"batch_id": batch_id, "source_id": source_id, "schema": schema, "kind": kind,
-                "group": json.loads(grp), "seq": seq, "received_at": received_at,
-                "total": len(records), "records": records}
+        while True:
+            with self._read() as db:
+                row = db.execute(
+                    "SELECT batch_id, source_id, schema, kind, grp, seq, received_at FROM batches"
+                    " WHERE done_at IS NULL AND given_up IS NULL AND owned > 0 AND retry_at <= ?"
+                    " ORDER BY rowid LIMIT 1", (now,)).fetchone()
+                if row is None:
+                    return None
+                batch_id, source_id, schema, kind, grp, seq, received_at = row
+                bodies = [body for (body,) in db.execute(
+                    "SELECT body FROM records WHERE owner_batch = ? AND body IS NOT NULL"
+                    " ORDER BY timestamp, record_id", (batch_id,))]
+            try:
+                records = [json.loads(body) for body in bodies]
+                batch = {"batch_id": batch_id, "source_id": source_id, "schema": schema, "kind": kind,
+                         "group": json.loads(grp), "seq": seq, "received_at": received_at,
+                         "total": len(records), "records": records}
+                _dumps({"batch": batch})  # server 回应的就是这个形状：先试一遍
+            except (ValueError, RecursionError):
+                with self._tx() as db:
+                    db.execute("UPDATE batches SET given_up = 'bad_body', given_up_at = ?"
+                               " WHERE batch_id = ? AND done_at IS NULL AND given_up IS NULL", (now, batch_id))
+                continue
+            return batch
 
     def confirm(self, batch_id: str, imported: int, now: int | None = None) -> tuple[int, dict]:
-        """spec §8.2：前哨回报收下几条。进度只往前走；收全了记 done_at 和 delivered_at。"""
+        """spec §8.2：前哨回报收下几条。进度只往前走；收全了记 done_at 和 delivered_at。
+
+        没收全：15 分钟后再给，attempts 加一；满 MAX_ATTEMPTS 次就放弃（given_up = 'attempts'），不再给。
+        只有这批已经到了可以再给的时候（retry_at <= now）才算一次：同一个回报重发（15 分钟内）不多算。
+        放弃了的批又来回报：收全照样算完成；没收全只记进度，不再排重给。"""
         now = _now(now)
         with self._tx() as db:
-            row = db.execute("SELECT owned, confirmed, done_at FROM batches WHERE batch_id = ?",
-                             (batch_id,)).fetchone()
+            row = db.execute("SELECT owned, confirmed, done_at, retry_at, attempts, given_up FROM batches"
+                             " WHERE batch_id = ?", (batch_id,)).fetchone()
             if row is None:
                 return 404, {"error": "没有这一批"}
-            owned, confirmed, done_at = row
+            owned, confirmed, done_at, retry_at, attempts, given_up = row
             if type(imported) is not int or not 0 <= imported <= owned:
                 return 400, {"error": "imported 超出范围"}
             if done_at is None:
                 if imported == owned:
                     confirmed = owned
                     done_at = now
-                    db.execute("UPDATE batches SET confirmed = ?, done_at = ? WHERE batch_id = ?",
-                               (owned, now, batch_id))
+                    db.execute("UPDATE batches SET confirmed = ?, done_at = ?, given_up = NULL,"
+                               " given_up_at = NULL WHERE batch_id = ?", (owned, now, batch_id))
                     db.execute("UPDATE records SET delivered_at = ?"
                                " WHERE owner_batch = ? AND delivered_at IS NULL", (now, batch_id))
+                elif given_up is not None:
+                    confirmed = max(confirmed, imported)
+                    db.execute("UPDATE batches SET confirmed = ? WHERE batch_id = ?", (confirmed, batch_id))
                 else:
                     confirmed = max(confirmed, imported)
-                    db.execute("UPDATE batches SET confirmed = ?, retry_at = ? WHERE batch_id = ?",
-                               (confirmed, now + RETRY_SEC, batch_id))
+                    if retry_at <= now:
+                        attempts += 1
+                    if attempts >= MAX_ATTEMPTS:
+                        db.execute("UPDATE batches SET confirmed = ?, attempts = ?, given_up = 'attempts',"
+                                   " given_up_at = ? WHERE batch_id = ?", (confirmed, attempts, now, batch_id))
+                    else:
+                        db.execute("UPDATE batches SET confirmed = ?, attempts = ?, retry_at = ?"
+                                   " WHERE batch_id = ?", (confirmed, attempts, now + RETRY_SEC, batch_id))
             shown = owned if done_at is not None else confirmed
         return 200, {"batch_id": batch_id, "total": owned, "imported": shown,
                      "status": status_of(shown, owned)}
+
+    # ---- 放弃了的批 ----
+
+    def given_up_batches(self) -> list[dict]:
+        """放弃了、不再给前哨的批，按收到的先后。只有 batch_id、计数和时间，没有记录内容。"""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT b.batch_id, b.received_at, b.given_up, b.given_up_at, b.attempts, b.owned, b.confirmed,"
+                " NOT EXISTS (SELECT 1 FROM records r WHERE r.owner_batch = b.batch_id AND r.body IS NULL)"
+                " FROM batches b WHERE b.given_up IS NOT NULL ORDER BY b.rowid").fetchall()
+        keys = ("batch_id", "received_at", "given_up", "given_up_at", "attempts", "owned", "confirmed",
+                "bodies_kept")
+        return [dict(zip(keys, r[:-1] + (bool(r[-1]),))) for r in rows]
+
+    def requeue(self, batch_id: str) -> bool:
+        """把一批放弃了的重新排队：次数归零，下一次 next 就可以给（按收到的先后排）。
+        没有这批返回 False；没放弃（还在排队或已经收全）、或者正文已经被 prune 清掉了，抛 ValueError。"""
+        with self._tx() as db:
+            row = db.execute("SELECT given_up FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            if row is None:
+                return False
+            if row[0] is None:
+                raise ValueError("这一批没有被放弃（还在排队，或者已经收全），不用重新排队")
+            if db.execute("SELECT 1 FROM records WHERE owner_batch = ? AND body IS NULL LIMIT 1",
+                          (batch_id,)).fetchone() is not None:
+                raise ValueError("这一批的正文已经被 prune 清掉了，不能再给前哨")
+            db.execute("UPDATE batches SET given_up = NULL, given_up_at = NULL, attempts = 0, retry_at = 0"
+                       " WHERE batch_id = ?", (batch_id,))
+        return True
 
     # ---- 令牌 ----
 
@@ -263,6 +340,15 @@ class Store:
         with self._tx() as db:
             if db.execute("SELECT 1 FROM tokens WHERE name = ?", (name,)).fetchone() is not None:
                 raise ValueError("已经有叫这个名字的令牌")
+            if kind == "consumer":
+                # 消费进度全局只有一份（batches 上的 confirmed/retry_at/done_at），第二把消费令牌会和前哨抢批
+                old = [n for (n,) in db.execute("SELECT name FROM tokens WHERE kind = 'consumer'"
+                                                " AND revoked_at IS NULL ORDER BY name")]
+                if old:
+                    raise ValueError(
+                        "已经有一把没吊销的消费令牌「%s」。只能有一个消费端：所有消费令牌共用同一个进度，"
+                        "第二把会把前哨的批抢走。要换令牌，先吊销旧的（token revoke %s），再发新的。"
+                        % ("」「".join(old), old[0]))
             db.execute("INSERT INTO tokens (name, kind, sha256, created_at) VALUES (?, ?, ?, ?)",
                        (name, kind, _sha(token), _now(now)))
         return token
@@ -339,13 +425,17 @@ class Store:
     # ---- 清理和状态 ----
 
     def prune(self, keep_days: int, now: int | None = None) -> int:
-        """spec §11：前哨收下早于 keep_days 天的记录，正文置空；id、批次、回执都留着。返回清掉的条数。"""
+        """spec §11：前哨收下早于 keep_days 天的记录，和早于 keep_days 天放弃了的批的记录，正文置空；
+        id、批次、回执都留着。返回清掉的条数。"""
         if type(keep_days) is not int or keep_days < 1:
             raise ValueError("保留天数至少 1")
         cutoff = _now(now) - keep_days * 86400
         with self._tx() as db:
-            return db.execute("UPDATE records SET body = NULL WHERE body IS NOT NULL"
-                              " AND delivered_at IS NOT NULL AND delivered_at < ?", (cutoff,)).rowcount
+            return db.execute(
+                "UPDATE records SET body = NULL WHERE body IS NOT NULL"
+                " AND ((delivered_at IS NOT NULL AND delivered_at < ?)"
+                " OR owner_batch IN (SELECT batch_id FROM batches WHERE given_up IS NOT NULL AND given_up_at < ?))",
+                (cutoff, cutoff)).rowcount
 
     def stats(self) -> dict:
         """只有计数和时间，没有记录内容。"""
@@ -353,7 +443,10 @@ class Store:
             batches = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
             waiting_batches, waiting_records = db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(owned), 0) FROM batches"
-                " WHERE done_at IS NULL AND owned > 0").fetchone()
+                " WHERE done_at IS NULL AND given_up IS NULL AND owned > 0").fetchone()
+            given_up_batches, given_up_records, given_up_bad_body = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(owned), 0), COALESCE(SUM(given_up = 'bad_body'), 0)"
+                " FROM batches WHERE given_up IS NOT NULL").fetchone()
             stored = db.execute("SELECT COUNT(*) FROM records WHERE body IS NOT NULL").fetchone()[0]
             delivered = db.execute("SELECT COUNT(*) FROM records WHERE delivered_at IS NOT NULL").fetchone()[0]
             last_push = dict(db.execute(
@@ -361,5 +454,7 @@ class Store:
                 " WHERE t.kind = 'upload' GROUP BY t.name").fetchall())
             sources = _sources(db)
         return {"batches": batches, "waiting_batches": waiting_batches, "waiting_records": waiting_records,
+                "given_up_batches": given_up_batches, "given_up_records": given_up_records,
+                "given_up_bad_body": given_up_bad_body,
                 "stored_bodies": stored, "delivered": delivered, "last_push": last_push,
                 "sources": sources}
