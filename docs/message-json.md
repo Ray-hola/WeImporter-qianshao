@@ -1,4 +1,4 @@
-> **副本**：这份是 WeExporter 仓库 `docs/message-json.md` 在 78e2f9b 的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
+> **副本**：这份是 WeExporter 仓库 `docs/message-json.md` 在 4d285d6 的副本，**以 WeExporter 那份为准**；文中的「本仓库」指 WeExporter。两边改协议时一起改。
 
 # 消息 JSON 格式（wechat-message/1）
 
@@ -8,12 +8,12 @@
 |---|---|---|
 | 按天的 JSONL | `~/Downloads/微信消息/<组名>/<日期>.jsonl`（默认文件夹，可在「设置 → 通用」改；日期是台北时间的日子），开了「存 JSON」的监控组抓到的每条新消息追加一行。这些 `.jsonl` 和同日期的 `<日期>/` 媒体文件夹会过期：早于保留期（默认 30 天）的，控制台启动时和每天清一次；想当档案留着，在「设置 → 通用 → 保留多久」选「一直留」 | 复制到 `~/Downloads/微信消息/<组名>/<日期>/`，`media.file` 是相对组文件夹的路径 |
 | 控制台接口 | `GET http://127.0.0.1:8765/api/messages` | `media.url` 是控制台取文件的地址（`/api/media?...`） |
-| 导出 JSON | 查询历史 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
-| webhook | 目的地选「结构化 JSON」；记录装在信封里，见 [protocol.md](protocol.md)（WeImporter 推送和拉取口给的是同一种信封） | 不带文件，`media` 只有类型、是否在本机，没有 `media.file`、`media.url` |
+| 导出 JSON | 联系人 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
+| webhook | 目的地选「结构化 JSON」；记录装在信封里，见 [protocol.md](protocol.md)（WeImporter 推送和拉取口给的是同一种信封） | 不带文件，`media` 只有 `kind`、`available`，读得到时还有 `width`、`height`；没有 `media.file`、`media.url`。卡片的 `link.thumb_url`（`music`、`card` 同）读得到时也有 |
 
 记录由 `wechat_cli_plus.build_record` 从消息原始 XML 生成（wechat-cli 带 `WECHAT_PLUS_JSON=1` 运行），
 出口在 `wechat_records.py`。格式有不兼容的改动时 `schema` 改成 `wechat-message/2`。
-控制台收件箱里的已读、收藏、投递状态存在 `.local/inbox.db`，不属于消息 JSON：上面四个出口的记录都不带这些字段，格式仍是 `wechat-message/1`。
+控制台「记录」里的已读、收藏、投递状态存在 `.local/inbox.db`，不属于消息 JSON：上面四个出口的记录都不带这些字段，格式仍是 `wechat-message/1`。
 
 ## 公共字段
 
@@ -61,7 +61,7 @@
 | `voice` | 语音 | `duration`、`transcript`（微信自带的转文字，可能为空） |
 | `emoji` | 表情 | 无 |
 | `file` | 文件 | `name`、`size`、`ext` |
-| `link` | 链接卡片（公众号文章、网页、视频链接） | `title`、`description`、`url`、`source` |
+| `link` | 链接卡片（公众号文章、网页、视频链接） | `title`、`description`、`url`、`source`、`thumb_url`（缩略图地址，取 `thumburl`，没有再取 `coverpicimageurl`；只收腾讯域名 `qq.com`、`qpic.cn` 的 http(s)；读不到就没有这个字段） |
 | `music` | 音乐卡片 | 同 `link` |
 | `channels` | 视频号 | `author`、`author_id`、`description`、`object_id`、`nonce_id`、`media_type`（`video`/`images`）、`duration` 或 `image_count`、`cover_url` |
 | `channels_live` | 视频号直播 | `author`、`author_id`、`description` |
@@ -80,7 +80,7 @@
 | `location_share` | 位置共享 | 无 |
 | `call` | 通话 | 无 |
 | `system` | 其他系统消息 | 无 |
-| `card` | 认不出的卡片 | 同 `link`（有标题、链接就带上） |
+| `card` | 认不出的卡片 | 同 `link`（有标题、链接就带上；`thumb_url` 同上） |
 | `unknown` | 认不出的类型 | 无 |
 
 ## 链接 `links`
@@ -135,10 +135,14 @@
 | `available` | 微信有没有把文件下载到本机（图片、视频、文件要在微信里点开过或自动下载过） |
 | `file` | 复制出来的副本（JSONL、导出 zip 有） |
 | `size` | 副本的字节数 |
+| `width` | 缩略图的宽（整数像素，1–10000）；图片、视频、表情、视频号封面有，从消息 XML 里读，读不到就没有这个字段 |
+| `height` | 缩略图的高，同 `width`；两个都读得到才会有 |
 | `url` | 控制台取文件的地址（`/api/messages` 有） |
 | `error` | 本机有记录但没复制出来的原因（比如语音没装解码库） |
 
 图片是解密后的原图，语音转成 WAV（要装 silk-python），表情和视频号封面从腾讯 CDN 取。超过 1 GB 的文件不复制。
+
+`thumb_url` 本身是腾讯 CDN 的网址；控制台里页面用 `GET /api/media?k=thumb&p=<令牌>`（令牌是网址的 base64url，去掉末尾的 `=`）经后端代取，规则同表情。
 
 ## 控制台接口 `GET /api/messages`
 
@@ -146,7 +150,7 @@
 
 | 参数 | 说明 |
 |---|---|
-| `chat` | 会话名（和「查询历史」里一样）；不填就必须给 `keyword`，搜全部会话 |
+| `chat` | 会话名（和「联系人」里一样）；不填就必须给 `keyword`，搜全部会话 |
 | `keyword` | 关键词 |
 | `start` / `end` | `YYYY-MM-DD`，台北的日子：从 `start` 那天台北 0 点到 `end` 那天台北 23:59:59（控制台换成本机时间再问上游） |
 | `type` | `text`、`link`、`file`、`image`、`voice`、`video`、`sticker`、`location`、`call`、`system` |
@@ -174,5 +178,5 @@ curl -s 'http://127.0.0.1:8765/api/messages?chat=%E6%96%87%E4%BB%B6%E4%BC%A0%E8%
 接收方要跟着改，对照表见 [protocol.md 第 6.1 节](protocol.md)。
 
 签名、令牌和其他 webhook 一样（`X-Wechat-Signature: sha256=<HMAC>`、`Authorization: Bearer`）。
-`kind` 是 `live`（监控）、`backfill`（提取历史）、`manual`（「发到…」）；「设置 → 目的地」里的「测试」发的测试批 `kind` 是 `test`
+`kind` 是 `live`（监控）、`backfill`（提取历史）、`manual`（「发到…」）；「目的地」页里的「测试」发的测试批 `kind` 是 `test`
 （`source_id` 是 `wechat-test`，不进发件流），接收端认出来丢掉就行。
